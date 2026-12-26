@@ -79,13 +79,17 @@ xvfb-run -a python3 smoke.py --fresh-cookie-each-case LHR-JFK:2027-03-17
 ./run.sh --resume-run 19
 
 # Offline regression tests:
-python3 -m unittest -q test_scraper test_imperva
+python3 -m unittest -q test_scraper test_imperva test_sweep_recovery
 ```
 
 Overlapping sweeps are rejected with exit 75. A run with any failed or untested
 date is `partial` (nonzero exit), never `ok`. Fatal startup/login is `error`.
 Retries are bounded (`--attempts`, default 2), with one same-session cookie
-recovery per attempt. Only classified protection failures trigger proxy
+recovery per attempt. Proxy selection and browser reopening after a failure
+happen inside the next guarded date attempt. Reopening failures consume the
+retry budget; exhausted dates are recorded as errors and later dates continue.
+The initial startup/login still fails fast rather than repeatedly sending OTPs.
+Only classified protection failures trigger proxy
 cooldown; cooldown waits cooperatively renew due bearer tokens.
 `--resume-run` reuses a complete daily manifest in an existing run, retaining
 verified dates and retrying pending/error dates. It appends observations/offers;

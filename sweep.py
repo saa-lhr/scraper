@@ -184,8 +184,9 @@ def run_sweep(s, args):
                         blocked = isinstance(exc, ImpervaError) and exc.cooldown
                         if blocked:
                             pm.mark_blocked(pm.current, reason=exc.kind)
-                        if attempt + 1 < args.attempts:
-                            open_browser(pm.next_proxy())
+                        # Leave browser unset. The next guarded attempt selects
+                        # the proxy and reopens it, so startup/login/cooldown
+                        # failures consume retries rather than aborting the run.
                 if flights is None:
                     status = "partial"
                     stats["anchors_failed"] += 1
