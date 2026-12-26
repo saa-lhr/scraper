@@ -673,7 +673,7 @@ def parse_availability(fpr):
     data = fpr.get("data", {}).get("pageDefinitionConfig", {}).get("pageData", {})
     errs = data.get("errorList", {}).get("globalErrors", {}).get("E", [])
     if errs:
-        msg = errs[0].get("message", "unknown error")
+        msg = str(errs[0].get("message") or "Unknown SAA availability error")
         if {str(e.get("code")) for e in errs} == {"66002"}:
             return [], None
         return [], msg
@@ -892,7 +892,7 @@ def main():
     p.add_argument("--proxy", type=int, default=0, help="Initial proxy index (0-2)")
     p.add_argument("--cooldown", type=int, default=600, help="Seconds to cool down a proxy after an Imperva challenge")
     p.add_argument("--uses-per-proxy", type=int, default=8, help="Anchors per proxy before proactive rotation")
-    p.add_argument("--pace", type=float, default=1.0, help="Seconds between anchors")
+    p.add_argument("--pace", type=float, default=1.0, help="Seconds between daily searches")
     args = p.parse_args()
     if not CONFIG or not PROXIES:
         p.error("Copy config.example.json to config.json and supply credentials/proxies first")

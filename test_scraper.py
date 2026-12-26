@@ -110,6 +110,11 @@ class Parsing(unittest.TestCase):
             {"code": "10035", "message": "Date rejected"})
         self.assertIsNotNone(s.parse_availability(negative)[1])
 
+    def test_error_with_null_message_is_not_empty_inventory(self):
+        flights, error = s.parse_availability(page(errors=[{"code": "10035", "message": None}]))
+        self.assertEqual(flights, [])
+        self.assertTrue(error)
+
     def test_http_failures_and_wrong_json_types_are_blocked(self):
         for status in (0, 401, 403, 429, 500):
             self.assertTrue(s.is_blocked_page({"_status": status}))
