@@ -1,96 +1,124 @@
-# SAA Voyager award inventory scraper
+# SAA Voyager award history
 
-Scrapes South African Airways Voyager award availability for eight transatlantic
-routes (LHR–BOS/JFK/IAD/EWR and their reverses, economy + business) from today
-through the next 365 days and appends every snapshot to a local SQLite database.
+Personal Chrome/CDP scraper derived from `taekusawardsearch/scrapers/saa/voyager.py`.
+No Hyper, CapSolver, paid CAPTCHA service, Playwright or Selenium.
 
-## Method
+## What it does
 
-Derived from `taekusawardsearch` (`scrapers/saa/voyager.py`,
-`antibot/unblocker/saa.py`, `jobs/saa.py`), with the paid anti-bot APIs replaced:
+Default routes: LHR–BOS/JFK/IAD and their reverses; economy and business.
+Dates are **UTC today through today + 365 days, inclusive**: 366 dates per route.
+There is no 358-day cutoff and no weekly-anchor shortcut. Each date gets its own
+search. An airline rejection beyond its booking window is recorded as such;
+requesting a date does not guarantee the airline offers inventory that far out.
 
-* **Cloudflare Turnstile** (myvoyager login) — solved by real headful Google
-  Chrome 159 under Xvfb, controlled via CDP using `websocket-client`. Reads the
-  `cf-turnstile-response` token from the DOM. No CapSolver.
-* **Imperva/Incapsula reese84** (book.flysaa.com award search) — solved by the
-  same Chrome instance by loading the `Override.action` ENC deeplink generated
-  by `tripFlow`. Chrome emulation matches the recorded macOS Chrome 159 HAR so
-  the reese84 sensor issues a valid cookie rather than an hCaptcha challenge.
-  No Hyper.
-* **Email OTP** — read from `sunfire.mxrouting.net:993` (IMAP SSL), filtering
-  `FROM @flysaa.com`, `SUBJECT "SAA Voyager Verification Code"`, and
-  `TO "saa1@crhome.us"`.
-* **Session reuse** — `authservice/auth/refresh` renews the 15-minute `ps-token`
-  without a new OTP for 18 minutes; beyond that a full login runs.
+* **Turnstile:** locates the actual checkbox through Chrome's DOM protocol,
+  including closed shadow roots and cross-origin iframe targets; sends mouse
+  input with the iframe's display scaling accounted for. Requires a real
+  response token before submitting credentials. Failure stops authentication.
+* **OTP:** requests a verification email, then reads a fresh code via IMAP/TLS.
+* **Authentication:** uses SAA's `authservice/auth/refresh` endpoint. A complete
+  new access/refresh pair is saved atomically before further requests; the old
+  refresh token is not reused after successful rotation. There is no artificial
+  chain-length cap. Every authentication check also retrieves the member profile
+  and account summary. This verifies authentication, **not flight availability**.
+* **Between runs:** the `saa-session.service` keeper renews at 10 minutes under
+  the same process lock as the scraper. It never initiates OTP logins. Without
+  the keeper, a four-times-daily cron job cannot maintain a short-lived session
+  during six-hour idle gaps. During sweeps, searches renew due tokens themselves.
+* **Incapsula:** Chrome loads the fresh tripFlow deeplink and runs the site's
+  real JavaScript/cookie flow. Login and search use the existing Linux-login /
+  recorded-macOS-booking UA settings; those settings are not a universal solve.
+  A blocked, missing, malformed or non-2xx response is an error, not zero seats.
+  Image CAPTCHA escalation is not guaranteed to be solved.
 
-All network traffic (myvoyager APIs and Amadeus `.action` endpoints) runs
-through Chrome's own network stack (`fetch()` via `Runtime.evaluate`), so TLS
-fingerprint, cookies and JS challenges stay coherent.
-
-Egress uses the three supplied Webshare static residential proxies in rotation.
-Imperva escalates to an hCaptcha challenge after roughly 10-20 rapid searches
-from one IP; `ProxyManager` proactively switches exits every
-`--uses-per-proxy` anchors (default 8) and puts any challenged IP into a
-10-minute cooldown (`--cooldown`) before trying it again.
+A successful refresh does not promise six-month session survival. Server-side
+revocation, refresh rejection or a prolonged outage can require Turnstile + OTP
+again. Transport/challenge failures are not mislabeled as token rejection.
 
 ## Setup
 
-Copy `config.example.json` to `config.json` and fill in the Voyager member
-number/password, IMAP mailbox password, and residential proxy list. `config.json`
-is gitignored so credentials stay off GitHub.
+Requires Linux, Google Chrome, `xvfb-run`, Python 3 and:
 
-## Files
-
-* `config.example.json` — template for `config.json` (credentials + proxies)
-* `cdp.py` — minimal Chrome DevTools Protocol client, local proxy-auth
-  forwarder, XHR/fetch capture hook
-* `saa_scrape.py` — main scraper
-* `run.sh` — `xvfb-run` + `flock` wrapper (prevents overlapping runs)
-* `saa_awards.db` — append-only SQLite history
-* `state.json` — current token and member profile (for refresh / lightLogin)
-* `chrome_profile/` — persistent Chrome profile (cookies)
-* `scrape.log` — run log
-
-## Database
-
-`award_flights` — one row per itinerary offer per run, with route, departure
-date, cabin, RBD, miles, taxes, currency, seats left, flight numbers, operating
-carriers, segment count, times and full JSON details. Primary key is
-autoincrement; `UNIQUE(run_id, ...)` prevents duplicates within a run while
-keeping every historical snapshot across runs. No rows are ever updated or
-deleted.
-
-`calendar_prices` — per-date miles + taxes from the FlexPricer CalendarMatrix
-(±3 days around each weekly anchor), also append-only.
-
-`scrape_runs` — one row per invocation with timing, status and counters.
-
-## Usage
-
-```bash
-# Full sweep (all 6 routes, 365 days):
-/home/chris/saa_scraper/run.sh
-
-# Quick test (one route, first 3 weekly anchors):
-/home/chris/saa_scraper/run.sh --routes LHR-JFK --limit-dates 3
-
-# Inspect history:
-sqlite3 /home/chris/saa_scraper/saa_awards.db \
-  "SELECT scraped_at, origin, destination, departure_date, cabin, miles, taxes, flight_numbers
-   FROM award_flights ORDER BY id DESC LIMIT 30;"
+```sh
+python3 -m pip install -r requirements.txt
+cp config.example.json config.json
+chmod 600 config.json
+# Fill in Voyager membership, passwords, IMAP server and proxy credentials.
 ```
 
-A full 8-route / 365-day sweep makes ~408 calendar anchors (~650 requests to
-book.flysaa.com); with proxy cooldowns it can take 45-120 minutes.
+Never commit `config.json`, `state.json`, browser profiles, HARs or proxy lists.
+CDP is local-only. State files and the wrapper's new runtime files are private.
 
-Installed crontab for `chris` (system timezone UTC, four runs/day):
+```sh
+# Explicit small test; exit 1 / partial by design because other dates are pending:
+./run.sh --routes LHR-JFK --limit-dates 2
 
+# Full six-route sweep (can take hours):
+./run.sh
+
+# Bounded live control / chosen date, not a complete sweep:
+xvfb-run -a python3 smoke.py --force-refresh LHR-JFK:2027-03-17
+
+# Offline regression tests:
+python3 -m unittest -q test_scraper
 ```
+
+Overlapping sweeps are rejected with exit 75. A run with any failed or untested
+date is `partial` (nonzero exit), never `ok`. Fatal startup/login is `error`.
+Retries are bounded (`--attempts`, default 2); proxy challenges use cooldowns.
+Useful options: `--routes`, `--days` (0–365), `--limit-dates`, `--proxy`,
+`--uses-per-proxy`, `--cooldown`, `--pace`.
+
+### Scheduling on the VPS
+
+Keep the session alive between sweeps:
+
+```sh
+sudo install -m 644 saa-session.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now saa-session.service
+sudo journalctl -u saa-session.service -n 30
+```
+
+Existing four-times-daily `chris` cron schedule (UTC):
+
+```cron
 TZ=UTC
 0 0,6,12,18 * * * /home/chris/saa_scraper/run.sh >> /home/chris/saa_scraper/cron.log 2>&1
 ```
 
-Useful options: `--routes`, `--days`, `--limit-dates`, `--proxy`,
-`--uses-per-proxy`, `--cooldown`, `--pace`, `--debug-save`.
-`python3 query.py --summary` prints the cheapest award per route/date/cabin
-from the most recent run.
+## Append-only history and honest coverage
+
+* `award_flights`: itinerary offers. Duplicates are suppressed within one run,
+  but the same offer in later runs creates new rows; prior offers are retained.
+* `calendar_prices`: calendar quotes, not proof that both cabins were searched.
+* `search_observations`: a `pending` manifest for every route/date/cabin, followed
+  by appended `available`, `no_seats` or `error` outcomes. The highest ID for a
+  run/route/date/cabin is its current outcome. Pending/error is **unknown**, not
+  unavailable. Code 66002 is accepted only without other errors and only for
+  the date actually requested, not the surrounding week.
+* `scrape_runs`: run status, timing and counters. Historical `anchors_*` columns
+  now count daily searches, not weekly anchors. Smoke tests are always labeled
+  partial and never prove a whole-year sweep.
+
+```sh
+python3 query.py --coverage
+python3 query.py --summary
+python3 query.py --latest 30
+```
+
+`--summary` uses the latest run, even if it has zero offers; it no longer silently
+falls back to an older run with flights. `--latest` intentionally displays history.
+Old pre-repair runs have no coverage manifest, so their `ok` label is not proof
+of full-year coverage. Old rows are preserved rather than rewritten.
+
+## Verified live during the December 26 repair
+
+On the VPS, a cold Chrome session completed Turnstile interaction and an email
+OTP login. A subsequent call rotated the pair and verified the authenticated
+profile. The Incapsula/Amadeus path then returned **4 economy offers for
+JNB–CPT, 2027-01-06** (a positive control, not an extra default route).
+LHR–JFK 2027-03-17 and LHR–BOS 2027-12-26 returned genuine Amadeus code 66002.
+These checks establish that the path can return inventory; they do not establish
+availability for every requested transatlantic date, business-cabin success, or
+a completed six-route year-long sweep.

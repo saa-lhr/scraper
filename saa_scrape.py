@@ -2,9 +2,9 @@
 """South African Airways Voyager award-inventory scraper for personal use.
 
 Runs headful Google Chrome under Xvfb, controlled over CDP (no Playwright,
-no Hyper, no CapSolver). Chrome's real browser environment solves:
-  * Cloudflare Turnstile on myvoyager.flysaa.com login
-  * Imperva/Incapsula reese84 on book.flysaa.com award search
+no Hyper, no CapSolver). Browser input handles interactive Turnstile; the
+site's own JavaScript handles the Incapsula sensor. Both paths must produce
+validated responses; challenges are never classified as empty inventory.
 All HTTP traffic runs inside Chrome's network stack so TLS fingerprint,
 cookies and JS challenges stay coherent.
 
@@ -16,6 +16,7 @@ Usage:
   xvfb-run -a -s "-screen 0 1440x900x24" python3 saa_scrape.py --limit-dates 3 --routes LHR-JFK
 """
 import argparse
+import fcntl
 import imaplib
 import json
 import os
@@ -48,15 +49,15 @@ CDP_PORT = 19222
 try:
     with open(CONFIG_PATH) as _f:
         CONFIG = json.load(_f)
-except (OSError, ValueError) as _e:
-    raise SystemExit(f"Cannot read {CONFIG_PATH}; copy config.example.json and fill in credentials: {_e}")
+except FileNotFoundError:
+    CONFIG = {}  # Permit offline parsing/tests without a secrets file.
 
-MEMBER_ID = str(CONFIG["member_id"])
-SAA_PASSWORD = CONFIG["saa_password"]
-EMAIL = CONFIG["email"]
-IMAP_SERVER = CONFIG["imap_server"]
-IMAP_PASSWORD = CONFIG["imap_password"]
-PROXIES = [tuple(p) for p in CONFIG["proxies"]]
+MEMBER_ID = str(CONFIG.get("member_id", ""))
+SAA_PASSWORD = CONFIG.get("saa_password", "")
+EMAIL = CONFIG.get("email", "")
+IMAP_SERVER = CONFIG.get("imap_server", "")
+IMAP_PASSWORD = CONFIG.get("imap_password", "")
+PROXIES = [tuple(p) for p in CONFIG.get("proxies", [])]
 CLIENT_ID = "mpchl-client_id"
 CLIENT_TYPE = "mpchl"
 SECRET = "_SAAETEBTLLPTOMT"
@@ -66,11 +67,9 @@ AMADEUS_BASE = "https://book.flysaa.com/plnext/flysaaAwardDX/"
 PAYMENT_PAGE = "https://voyager.flysaa.com/web/voyager/my-voyager/book-a-flight/payment"
 TURNSTILE_SITEKEY = "0x4AAAAAADluV6HmXcTvFrdd"
 
-DEFAULT_ROUTES = ["LHR-BOS", "LHR-JFK", "LHR-IAD", "LHR-EWR",
-                  "BOS-LHR", "JFK-LHR", "IAD-LHR", "EWR-LHR"]
-BOOKING_WINDOW = 358
+DEFAULT_ROUTES = ["LHR-BOS", "LHR-JFK", "LHR-IAD", "BOS-LHR", "JFK-LHR", "IAD-LHR"]
 HORIZON_DAYS = 365
-MAX_REFRESH_CHAIN = 2  # ~30 min; then fresh Turnstile + OTP login
+REFRESH_AFTER = 10 * 60
 CABINS = ("ECONOMY", "BUSINESS")
 STAR_RBD_TO_CABIN = {"X": "ECONOMY", "I": "BUSINESS", "O": "FIRST"}
 
@@ -88,12 +87,26 @@ CHROME_META = {
     "model": "",
     "mobile": False,
 }
+# During Turnstile, advertise the real Linux/Xvfb browser so the UA and the
+# canvas/WebGL/font/screen fingerprint agree. Switch to the macOS HAR UA only
+# for book.flysaa.com, where Imperva's reese84 expects that exact client hint.
+LINUX_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+LINUX_META = {
+    "brands": CHROME_META["brands"],
+    "fullVersion": CHROME_META["fullVersion"],
+    "platform": "Linux",
+    "platformVersion": "",
+    "architecture": "x86",
+    "model": "",
+    "mobile": False,
+}
+BROWSER_TZ = "America/New_York"  # matches the US residential egress IPs
 _SEPARATORS = re.compile(r"[,\s]+")
 AMADEUS_DATETIME_FORMAT = "%b %d %Y %I:%M:%S %p"
 
 
 def log(msg):
-    line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    line = f"[{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')}] {msg}"
     print(line, flush=True)
     try:
         with open(LOG_PATH, "a") as f:
@@ -192,6 +205,19 @@ CREATE TABLE IF NOT EXISTS calendar_prices (
     UNIQUE(run_id, origin, destination, date, miles, taxes, currency)
 );
 CREATE INDEX IF NOT EXISTS idx_calendar_route_date ON calendar_prices(origin, destination, date);
+CREATE TABLE IF NOT EXISTS search_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    observed_at TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    departure_date TEXT NOT NULL,
+    cabin TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','available','no_seats','error')),
+    detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_search_coverage
+ON search_observations(run_id, origin, destination, departure_date, cabin, id);
 """
 
 
@@ -237,6 +263,17 @@ class DB:
             [(run_id, now, origin, destination, *c) for c in cells])
         self.conn.commit()
         return self.conn.total_changes - before
+
+    def observe(self, run_id, origin, destination, date, status, detail=None, flights=()):
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.executemany(
+            """INSERT INTO search_observations
+            (run_id, observed_at, origin, destination, departure_date, cabin, status, detail)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            [(run_id, now, origin, destination, date, cabin,
+              ("available" if any(f["cabin"] == cabin for f in flights) else "no_seats")
+              if status == "complete" else status, detail) for cabin in CABINS])
+        self.conn.commit()
 
     def close(self):
         self.conn.close()
@@ -285,16 +322,25 @@ def fetch_otp(dt_sent, timeout=70):
 # ---------------------------------------------------------------------------
 class SAABrowser:
     def __init__(self, proxy=None, port=CDP_PORT):
-        self.chrome = Chrome(PROFILE_DIR, port=port, proxy=proxy)
+        self.chrome = Chrome(PROFILE_DIR, port=port, proxy=proxy, swiftshader=False)
         self.cdp = self.chrome.cdp
         self.cdp.call("Network.enable")
         self.cdp.call("Runtime.enable")
+        self.set_linux_ua()
+        self.state = self._load_state()
+
+    def set_linux_ua(self):
+        self.cdp.call("Emulation.setTimezoneOverride", {"timezoneId": BROWSER_TZ})
+        self.cdp.call("Emulation.setUserAgentOverride", {
+            "userAgent": LINUX_UA, "platform": "Linux x86_64",
+            "userAgentMetadata": LINUX_META, "acceptLanguage": "en-US,en;q=0.9",
+        })
+
+    def set_mac_ua(self):
         self.cdp.call("Emulation.setUserAgentOverride", {
             "userAgent": CHROME_UA, "platform": "MacIntel",
             "userAgentMetadata": CHROME_META, "acceptLanguage": "en-US,en;q=0.9",
         })
-        self.cdp.install_capture()
-        self.state = self._load_state()
 
     @staticmethod
     def _load_state():
@@ -308,8 +354,12 @@ class SAABrowser:
 
     def _save_state(self):
         tmp = STATE_PATH + ".tmp"
-        with open(tmp, "w") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w") as f:
             json.dump(self.state, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, STATE_PATH)
 
     def close(self):
@@ -328,11 +378,12 @@ class SAABrowser:
                                 body=json.dumps(payload) if payload is not None else None)
         return out
 
-    def _wait_turnstile(self, timeout=100):
-        deadline = time.time() + timeout
-        started = time.time()
-        triggered = False
-        while time.time() < deadline:
+    def _wait_turnstile(self, timeout=180):
+        """Interact with the widget and require a real response token."""
+        deadline = time.monotonic() + timeout
+        last_click = 0
+        clicks = 0
+        while time.monotonic() < deadline:
             tok = self.cdp.eval("""(() => {
               const el = document.querySelector('input[name="cf-turnstile-response"]');
               if (el && el.value) return el.value;
@@ -342,15 +393,20 @@ class SAABrowser:
             })()""")
             if tok:
                 return tok
-            # Some Turnstile modes wait for an explicit execute() call.
-            if not triggered and time.time() - started > 25:
-                triggered = True
-                self.cdp.eval("(() => { try { window.turnstile.execute(); } catch(e) {} })()")
+            if clicks < 4 and time.monotonic() - last_click >= 20:
+                last_click = time.monotonic()
+                try:
+                    if self.cdp.click_challenge_checkbox():
+                        clicks += 1
+                        log(f"Turnstile: browser mouse click on checkbox ({clicks}/4)")
+                except Exception as e:
+                    log(f"Turnstile interaction not ready ({type(e).__name__})")
             time.sleep(1)
         return None
 
     def full_login(self):
         """Log in with a Chrome-solved Turnstile token and an IMAP OTP."""
+        self.set_linux_ua()
         log("Logging in (Chrome Turnstile + IMAP OTP)")
         self.cdp.navigate(MYVOYAGER_BASE + "/member/auth/login", wait_until="domContentLoaded", timeout=60)
         token = self._wait_turnstile()
@@ -368,9 +424,9 @@ class SAABrowser:
             {"clientid": CLIENT_ID, "secret": SECRET, "captchatype": "cloudflare", "captchatoken": token},
             MYVOYAGER_BASE + "/member/auth/login")
         temp_token = login["headers"].get("ps-temp_token")
-        cust = (login["json"].get("object", {}).get("loginResponse") or {}).get("customerNumber")
+        cust = ((login.get("json") or {}).get("object", {}).get("loginResponse") or {}).get("customerNumber")
         if not (temp_token and cust):
-            raise RuntimeError(f"password login failed ({login['status']}): {login['body'][:250]}")
+            raise RuntimeError(f"password login failed (HTTP {login['status']}); no OTP sent")
         dt_sent = datetime.now(timezone.utc) - timedelta(seconds=2)
         send = self.myvoyager_api(
             "member-service/prdt/member/token/v1/create", "POST",
@@ -392,19 +448,20 @@ class SAABrowser:
              "clientid": CLIENT_ID, "secret": SECRET},
             MYVOYAGER_BASE + "/member/auth/two-factor-authentication")
         if not gen["json"].get("success"):
-            raise RuntimeError(f"OTP rejected ({gen['status']}): {gen['body'][:250]}")
+            raise RuntimeError(f"OTP rejected (HTTP {gen['status']})")
         accesskey = gen["headers"].get("accesskey")
         cid = (gen["json"].get("loginResponse") or {}).get("cid")
         tok_res = self.myvoyager_api("authservice/auth/getToken", "GET",
                                      headers={"accesskey": accesskey, "cid": cid},
                                      referer=MYVOYAGER_BASE + "/member/auth/two-factor-authentication")
         ps_token = tok_res["headers"].get("ps-token")
-        if not (tok_res["json"].get("success") and ps_token):
-            raise RuntimeError(f"getToken failed ({tok_res['status']}): {tok_res['body'][:250]}")
+        if not (tok_res["json"].get("success") and ps_token and tok_res["headers"].get("ps-refreshtoken")):
+            raise RuntimeError(f"getToken failed (HTTP {tok_res['status']})")
         self.state["ps_token"] = ps_token
         self.state["refresh_token"] = tok_res["headers"].get("ps-refreshtoken")
         self.state["issued_at"] = time.time()
         self.state["refreshes"] = 0
+        self._save_state()  # Persist the rotated pair before any further network request.
         self._load_profile(ps_token)
         log("Login OK (OTP)")
         return True
@@ -419,39 +476,68 @@ class SAABrowser:
                                      {"object": {"companyCode": "SA", "programCode": "VOYAG",
                                                  "membershipNumber": MEMBER_ID,
                                                  "isBonusRequired": "Y", "tierOptionsRequired": True}}, auth, ref)
-        if not (profile["json"].get("object") and summary["json"].get("object")):
-            raise RuntimeError("could not load member profile / summary")
+        if not (profile["status"] == 200 and summary["status"] == 200
+                and profile["json"].get("object", {}).get("memberAccount", {}).get("memberProfile", {}).get("individualInfo")
+                and summary["json"].get("object")):
+            raise RuntimeError(f"Authenticated member profile/summary not verified (HTTP {profile['status']}/{summary['status']})")
         self.state["profile"] = profile["json"]
         self.state["summary"] = summary["json"]
         self._save_state()
 
-    def ensure_login(self):
-        """Renew the session without an OTP using single-use refresh tokens,
-        but bound the refresh chain so a fresh OTP login happens every ~30 min
-        (SAA's ps-token lives ~15 min per refresh; see taekusawardsearch CLAUDE.md)."""
-        self.cdp.navigate(MYVOYAGER_BASE + "/member/dashboard", wait_until="domContentLoaded", timeout=60)
-        tok = self.state.get("ps_token")
-        rt = self.state.get("refresh_token")
-        issued = self.state.get("issued_at") or 0
-        refreshes = int(self.state.get("refreshes") or 0)
-        if tok and rt and refreshes < MAX_REFRESH_CHAIN and time.time() - issued < 18 * 60:
-            ref = self.myvoyager_api(
-                "authservice/auth/refresh", "GET",
-                headers={"authorization": "Bearer " + tok, "refreshtoken": rt,
-                         "clientid": CLIENT_ID, "secret": SECRET},
-                referer=MYVOYAGER_BASE + "/member/dashboard")
-            if ref["status"] == 200 and ref["json"].get("success") and ref["headers"].get("ps-token"):
-                self.state["ps_token"] = ref["headers"]["ps-token"]
-                self.state["refresh_token"] = ref["headers"].get("ps-refreshtoken")
-                self.state["issued_at"] = time.time()
-                self.state["refreshes"] = refreshes + 1
-                self._save_state()
-                log(f"Login refreshed without OTP ({self.state['refreshes']}/{MAX_REFRESH_CHAIN})")
+    def ensure_login(self, force_refresh=False, allow_full_login=True):
+        """Chain rotated pairs without an artificial chain limit.
+
+        A challenge/transport error is not an authentication rejection. Persist
+        each complete pair before profile validation; never retry a spent pair.
+        The process lock in main also serializes the between-sweeps keeper.
+        """
+        self.set_linux_ua()
+        self.cdp.navigate(MYVOYAGER_BASE + "/member/auth/login", wait_until="domContentLoaded", timeout=60)
+        tok, rt = self.state.get("ps_token"), self.state.get("refresh_token")
+        if tok and rt:
+            due = time.time() - self.state.get("issued_at", 0) >= REFRESH_AFTER
+            if force_refresh or due:
+                ref = self.myvoyager_api(
+                    "authservice/auth/refresh", "GET",
+                    headers={"authorization": "Bearer " + tok, "refreshtoken": rt,
+                             "clientid": CLIENT_ID, "secret": SECRET},
+                    referer=MYVOYAGER_BASE + "/member/dashboard")
+                h, answer = ref.get("headers", {}), ref.get("json") or {}
+                if ref["status"] == 200 and answer.get("success") is True and h.get("ps-token") and h.get("ps-refreshtoken"):
+                    self.state.update(ps_token=h["ps-token"], refresh_token=h["ps-refreshtoken"],
+                                      issued_at=time.time(), refreshes=int(self.state.get("refreshes") or 0) + 1)
+                    self._save_state()
+                    tok = self.state["ps_token"]
+                    log(f"Authentication token pair rotated (chain={self.state['refreshes']}; no OTP required)")
+                elif ref["status"] == 200 and answer.get("success") is True:
+                    self.state.pop("ps_token", None)
+                    self.state.pop("refresh_token", None)
+                    self._save_state()
+                    raise RuntimeError("Refresh returned an incomplete rotated pair; refusing to reuse the old pair")
+                elif ref["status"] == 401 or answer.get("success") is False:
+                    self.state.pop("ps_token", None)
+                    self.state.pop("refresh_token", None)
+                    self._save_state()
+                    tok = None
+                    log(f"SAA rejected refresh (HTTP {ref['status']}); fresh login required")
+                else:
+                    raise RuntimeError(f"Refresh unresolved (HTTP {ref['status']}); not an authentication verdict")
+            if tok:
+                self._load_profile(tok)  # Validate the bearer, not just the refresh response.
+                self.set_mac_ua()
+                if not getattr(self, "_capture_installed", False):
+                    self.cdp.install_capture()
+                    self._capture_installed = True
+                log("Authenticated profile verified; availability not yet checked")
                 return True
-            log("Refresh token rejected; logging in with OTP")
-        elif refreshes >= MAX_REFRESH_CHAIN:
-            log(f"Refresh chain reached {MAX_REFRESH_CHAIN}; logging in with OTP")
-        return self.full_login()
+        if not allow_full_login:
+            raise RuntimeError("No renewable session; keeper will not send OTPs")
+        ok = self.full_login()
+        self.set_mac_ua()
+        if not getattr(self, "_capture_installed", False):
+            self.cdp.install_capture()
+            self._capture_installed = True
+        return ok
 
     @property
     def ps_token(self):
@@ -499,8 +585,10 @@ class SAABrowser:
             "PAYMENT_TYPE": "CC1", "status": "status",
         }
 
-    def trip_flow(self, origin, destination, dep_date):
+    def trip_flow(self, origin, destination, dep_date, retry=True):
         """Mint the Amadeus Override.action ENC deeplink for one route+date."""
+        if time.time() - self.state.get("issued_at", 0) >= REFRESH_AFTER:
+            self.ensure_login()
         self.cdp.navigate(MYVOYAGER_BASE + "/member/dashboard", wait_until="domContentLoaded", timeout=60)
         payload = {"object": {
             "companyCode": "SA", "programCode": "VOYAG", "membershipNumber": MEMBER_ID,
@@ -517,11 +605,11 @@ class SAABrowser:
                                  {"authorization": "Bearer " + self.ps_token},
                                  MYVOYAGER_BASE + "/member/dashboard")
         tr = (out["json"].get("object") or {}).get("tripFlowResponse") or {}
-        if out["status"] == 401:
-            self.ensure_login()
-            return self.trip_flow(origin, destination, dep_date)
+        if out["status"] == 401 and retry:
+            self.ensure_login(force_refresh=True)
+            return self.trip_flow(origin, destination, dep_date, retry=False)
         if not tr.get("params"):
-            raise RuntimeError(f"tripFlow failed ({out['status']}): {out['body'][:250]}")
+            raise RuntimeError(f"tripFlow failed (HTTP {out['status']}); no usable deeplink")
         return tr
 
 
@@ -538,9 +626,13 @@ def wait_for_action(cdp, action_name, timeout=50):
             cap = None
         if cap and cap.get("text"):
             try:
-                return json.loads(cap["text"])
+                result = json.loads(cap["text"])
+                if not isinstance(result, dict):
+                    return {"_raw": "unexpected JSON type", "_status": cap.get("status")}
+                result["_status"] = cap.get("status")
+                return result
             except ValueError:
-                return {"_raw": cap["text"], "_url": cap.get("url", "")}
+                return {"_raw": cap["text"], "_url": cap.get("url", ""), "_status": cap.get("status")}
         time.sleep(0.7)
     return None
 
@@ -582,12 +674,14 @@ def parse_availability(fpr):
     errs = data.get("errorList", {}).get("globalErrors", {}).get("E", [])
     if errs:
         msg = errs[0].get("message", "unknown error")
-        if "no seats available" in msg.lower():
+        if {str(e.get("code")) for e in errs} == {"66002"}:
             return [], None
         return [], msg
     availability = data.get("business", {}).get("Availability", {})
     if not availability.get("proposedBounds"):
-        return [], None
+        return [], "Missing Availability.proposedBounds; not evidence of no seats"
+    if not isinstance(availability.get("matrix", {}).get("rows"), dict) or not isinstance(availability.get("recommendationList"), list):
+        return [], "Incomplete Availability matrix/recommendations"
     currency = availability.get("currencyBean", {}).get("code", "USD") or "USD"
     bounded_results = []
     for bound in availability["proposedBounds"]:
@@ -641,8 +735,11 @@ def parse_availability(fpr):
                 if index >= len(bounded_results) or fid not in bounded_results[index]:
                     continue
                 itin = dict(bounded_results[index][fid])
+                itin["segments"] = [dict(segment) for segment in itin["segments"]]
                 rbd = cf.get("rbd", "")
-                cabin = STAR_RBD_TO_CABIN.get(rbd, "ECONOMY")
+                cabin = STAR_RBD_TO_CABIN.get(rbd)
+                if cabin is None:
+                    return [], f"Unrecognized award booking class: {rbd!r}"
                 if cabin not in CABINS:
                     continue
                 itin["rbd"] = rbd
@@ -710,7 +807,8 @@ def is_blocked_page(fpr):
         return True  # any HTML response from an .action endpoint is a challenge/block
     if any(k in str(fpr.get("_url", "")) for k in ("_Incapsula_Resource", "hcaptcha")):
         return True
-    return fpr.get("_status") in (403, 429)
+    status = fpr.get("_status")
+    return status is not None and not 200 <= status < 300
 
 
 class ProxyManager:
@@ -757,201 +855,60 @@ class ProxyManager:
 # ---------------------------------------------------------------------------
 # Main sweep
 # ---------------------------------------------------------------------------
-def run_sweep(args):
-    db = DB()
-    routes = [r.strip().upper() for r in args.routes.split(",") if r.strip()] if args.routes else DEFAULT_ROUTES
-    today = datetime.now().date()
-    end_date = today + timedelta(days=min(args.days, HORIZON_DAYS))
-    run_id = db.start_run(routes, args.days)
-    log(f"Run #{run_id}: routes={routes}, today={today}, horizon={end_date}")
-
-    # Anchor dates: day 4 stride 7 so CalendarMatrix (±3 days) covers every date.
-    anchors = [(today + timedelta(days=i)).strftime("%Y-%m-%d")
-               for i in range(4, min(args.days, BOOKING_WINDOW), 7)]
-    if args.limit_dates:
-        anchors = anchors[:args.limit_dates]
-
-    pm = ProxyManager(len(PROXIES), initial=args.proxy, cooldown=args.cooldown,
-                      max_uses=args.uses_per_proxy)
-    browser = None
-    stats = dict(anchors_ok=0, anchors_failed=0, dispatchers_ok=0,
-                 dispatchers_failed=0, flights_inserted=0, calendar_inserted=0)
-    status = "ok"
-    try:
-        def open_browser(px_idx):
-            """Start Chrome on a proxy and authenticate, rotating on login failure."""
-            nonlocal browser
-            for attempt in range(len(PROXIES)):
-                idx = (px_idx + attempt) % len(PROXIES)
-                if browser:
-                    browser.close()
-                    browser = None
-                px = PROXIES[idx]
-                log(f"Starting Chrome via residential proxy {px[0]}:{px[1]}")
-                browser = SAABrowser(proxy=px, port=CDP_PORT + (idx % 3))
+def keep_session_alive():
+    """Renew between sweeps under the same process lock; never send OTP here."""
+    last_report = None
+    while True:
+        try:
+            with open(os.path.join(HOME, ".run.lock"), "a") as lock:
                 try:
-                    browser.ensure_login()
-                    pm.current = idx
-                    pm.uses[idx] = 0
-                    return
-                except Exception as e:
-                    log(f"Login failed on {px[0]} (attempt {attempt + 1}/{len(PROXIES)}): {e}")
-            raise RuntimeError("Could not log in on any residential proxy")
-
-        open_browser(pm.current)
-        visited = set()
-        for route in routes:
-            origin, destination = route.split("-")
-            log(f"=== {origin}-{destination}: {len(anchors)} anchors")
-            for anchor in anchors:
-                adate = datetime.strptime(anchor, "%Y-%m-%d").date()
-                if adate > end_date:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(30)
                     continue
-                # Rotate egress before Imperva's per-IP reputation degrades into hCaptcha.
-                if pm.uses[pm.current] >= pm.max_uses:
+                state = SAABrowser._load_state()
+                if state.get("refresh_token") and time.time() - state.get("issued_at", 0) >= REFRESH_AFTER:
+                    browser = SAABrowser(proxy=PROXIES[0], port=CDP_PORT)
                     try:
-                        open_browser(pm.next_proxy())
-                    except Exception as e:
-                        log(f"proactive proxy rotation failed: {e}")
-                fpr = None
-                for attempt in range(4):
-                    try:
-                        tr = browser.trip_flow(origin, destination, adate)
-                    except Exception as e:
-                        log(f"[{route} {anchor}] tripFlow error: {e}")
-                        try:
-                            open_browser(pm.next_proxy(blocked=True))
-                        except Exception as e2:
-                            log(f"re-login failed: {e2}")
-                        continue
-                    deeplink = (tr.get("url") or AMADEUS_BASE + "Override.action") + "?" + urlencode(tr["params"])
-                    # Let Chrome load the deeplink and solve Incapsula/reese84.
-                    browser.cdp._events.clear()
-                    try:
-                        browser.cdp.navigate(deeplink, wait_until="none", timeout=60)
-                        fpr = wait_for_action(browser.cdp, "FlexPricerAwardAvailability.action", timeout=55)
-                    except Exception as e:
-                        log(f"[{route} {anchor}] navigation error: {e}")
-                        fpr = None
-                    if args.debug_save and fpr and is_blocked_page(fpr):
-                        with open(os.path.join(HOME, f"blocked_{origin}{destination}_{anchor}_a{attempt}.json"), "w") as f:
-                            json.dump(fpr, f)
-                    if fpr and not is_blocked_page(fpr):
-                        pm.note_use()
-                        break
-                    log(f"[{route} {anchor}] FPR blocked/unreadable (attempt {attempt + 1}/4); rotating proxy")
-                    fpr = None
-                    try:
-                        open_browser(pm.next_proxy(blocked=True))
-                    except Exception as e:
-                        log(f"re-login failed: {e}")
-                if not fpr:
-                    stats["anchors_failed"] += 1
-                    log(f"[{route} {anchor}] giving up after 4 attempts")
-                    continue
-                if args.debug_save:
-                    with open(os.path.join(HOME, f"fpr_{origin}{destination}_{anchor}.json"), "w") as f:
-                        json.dump(fpr, f)
-                codes = fpr_error_codes(fpr)
-                if "66002" in codes:
-                    stats["anchors_ok"] += 1
-                    log(f"[{route} {anchor}] no seats (66002)")
-                    continue
-                cells = parse_calendar(fpr)
-                if cells:
-                    stats["calendar_inserted"] += db.add_calendar(
-                        run_id, origin, destination, cells)
-                stats["anchors_ok"] += 1
-                log(f"[{route} {anchor}] calendar cells={len(cells)}, errors={codes}, "
-                    f"session={str(fpr.get('sessionId'))[:20]}")
-
-                dp = dispatcher_params(fpr)
-                if not dp:
-                    log(f"[{route} {anchor}] no prevDMin; skipping dispatcher")
-                    continue
-                # One dispatcher call for the anchor's selected date, plus one per
-                # calendar-priced date in ±3 days that has not been visited.
-                dates = sorted({d for d, *_ in cells})
-                if dp.get("B_DATE_1"):
-                    try:
-                        dates.append(amadeus_dt_to_date(dp["B_DATE_1"]) if " " in str(dp["B_DATE_1"])
-                                     else datetime.strptime(str(dp["B_DATE_1"])[:8], "%Y%m%d").strftime("%Y-%m-%d"))
-                    except ValueError:
-                        pass
-                for d in sorted(set(dates)):
-                    key = (route, d)
-                    if key in visited:
-                        continue
-                    visited.add(key)
-                    p = dict(dp)
-                    p["B_DATE_1"] = datetime.strptime(d, "%Y-%m-%d").strftime("%Y%m%d0000")
-                    p["PAGE_TICKET"] = "0"
-                    out = amadeus_post(browser.cdp, "FlexPricerAvailabilityDispatcherPui.action", p,
-                                       jsessionid=fpr.get("sessionId"))
-                    try:
-                        avail = json.loads(out["body"])
-                    except ValueError:
-                        stats["dispatchers_failed"] += 1
-                        log(f"[{route} {d}] dispatcher non-JSON ({out['status']}): {out['body'][:150]}")
-                        continue
-                    if is_blocked_page(avail):
-                        stats["dispatchers_failed"] += 1
-                        log(f"[{route} {d}] dispatcher blocked")
-                        continue
-                    flights, err = parse_availability(avail)
-                    if err:
-                        stats["dispatchers_failed"] += 1
-                        log(f"[{route} {d}] dispatcher error: {err}")
-                        continue
-                    stats["dispatchers_ok"] += 1
-                    rows = []
-                    for fl in flights:
-                        segs = fl["segments"]
-                        rows.append((
-                            origin, destination, fl["departureTime"][:10], fl["cabin"], fl["rbd"],
-                            fl["miles"], fl["taxes"], "USD" if fl["currency"] == "USD" else fl["currency"],
-                            fl["seatsLeft"],
-                            ",".join(s["operatingCarrier"] + s["flightNumber"] for s in segs),
-                            ",".join(sorted({s["operatingCarrier"] for s in segs})),
-                            len(segs), fl["departureTime"], fl["arrivalTime"],
-                            fl.get("duration"), json.dumps(fl),
-                        ))
-                    if rows:
-                        n = db.add_flights(run_id, rows)
-                        stats["flights_inserted"] += n
-                        log(f"[{route} {d}] {len(rows)} offers ({n} new)")
-                    else:
-                        log(f"[{route} {d}] 0 offers")
-                if args.pace:
-                    time.sleep(args.pace)
-    except KeyboardInterrupt:
-        status = "interrupted"
-    except Exception as e:
-        status = "error"
-        log(f"FATAL: {e!r}")
-        import traceback
-        log(traceback.format_exc())
-    finally:
-        if browser:
-            browser.close()
-        db.finish_run(run_id, status, **stats)
-        db.close()
-        log(f"Run #{run_id} finished ({status}): {stats}")
+                        browser.ensure_login(force_refresh=True, allow_full_login=False)
+                    finally:
+                        browser.close()
+                    last_report = None
+        except Exception as exc:
+            message = f"Session keeper: {type(exc).__name__}: {str(exc)[:200]}"
+            if message != last_report:
+                log(message)
+                last_report = message
+        time.sleep(30)
 
 
 def main():
     p = argparse.ArgumentParser(description="SAA Voyager award inventory scraper (append-only SQLite history)")
-    p.add_argument("--routes", help="Comma-separated routes, e.g. LHR-JFK,BOS-LHR (default: all 8)")
+    p.add_argument("--routes", help="Comma-separated routes, e.g. LHR-JFK,BOS-LHR (default: all 6)")
     p.add_argument("--days", type=int, default=HORIZON_DAYS, help="Days from today to sweep (default 365)")
-    p.add_argument("--limit-dates", type=int, default=0, help="Cap number of anchor dates (for testing)")
+    p.add_argument("--limit-dates", type=int, default=0, help="Test first N dates; deliberately marks the run partial")
+    p.add_argument("--attempts", type=int, default=2, help="Bounded attempts per date")
+    p.add_argument("--keepalive", action="store_true", help="Keep rotating existing session between scheduled sweeps; no OTPs")
     p.add_argument("--proxy", type=int, default=0, help="Initial proxy index (0-2)")
     p.add_argument("--cooldown", type=int, default=600, help="Seconds to cool down a proxy after an Imperva challenge")
     p.add_argument("--uses-per-proxy", type=int, default=8, help="Anchors per proxy before proactive rotation")
     p.add_argument("--pace", type=float, default=1.0, help="Seconds between anchors")
-    p.add_argument("--debug-save", action="store_true", help="Save raw FPR JSON per anchor")
     args = p.parse_args()
-    run_sweep(args)
+    if not CONFIG or not PROXIES:
+        p.error("Copy config.example.json to config.json and supply credentials/proxies first")
+    if not 0 <= args.days <= HORIZON_DAYS or args.limit_dates < 0 or args.attempts < 1 or args.pace < 0:
+        p.error("Invalid date horizon, limit, attempts or pace")
+    if args.keepalive:
+        return keep_session_alive()
+    from sweep import run_sweep
+    with open(os.path.join(HOME, ".run.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("Another scrape/refresh holds the session lock; refusing overlapping run")
+            return 75
+        return run_sweep(sys.modules[__name__], args)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

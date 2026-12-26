@@ -10,3 +10,13 @@ chrome_profile/
 __pycache__/
 *.pyc
 *.har
+proxies*.txt
+har_tokens.json
+repair-stage/
+ts_*/
+venv/
+*.png
+# One-off investigations are not release code.
+probe_*.py
+diag_*.py
+mac_turnstile.py

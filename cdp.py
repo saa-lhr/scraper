@@ -9,6 +9,7 @@ import base64
 import itertools
 import json
 import os
+import select
 import socket
 import subprocess
 import threading
@@ -53,6 +54,7 @@ class LocalProxyAuth:
             threading.Thread(target=self._handle, args=(client,), daemon=True).start()
 
     def _handle(self, client):
+        upstream = None
         try:
             client.settimeout(20)
             data = b""
@@ -79,7 +81,9 @@ class LocalProxyAuth:
                 if b" 200 " not in resp.split(b"\r\n", 1)[0]:
                     client.sendall(resp)
                     return
-                client.sendall(resp + rest)
+                client.sendall(resp)
+                if rest:
+                    upstream.sendall(rest)
             else:
                 filtered = [ln for ln in lines[1:] if not ln.lower().startswith("proxy-authorization:")]
                 req = (lines[0] + "\r\n" + "\r\n".join(filtered) +
@@ -87,29 +91,19 @@ class LocalProxyAuth:
                 upstream.sendall(req + rest)
             client.settimeout(None)
             upstream.settimeout(None)
-            threading.Thread(target=self._pipe, args=(client, upstream), daemon=True).start()
-            threading.Thread(target=self._pipe, args=(upstream, client), daemon=True).start()
-        except Exception:
-            try:
-                client.close()
-            except OSError:
-                pass
-
-    @staticmethod
-    def _pipe(src, dst):
-        try:
-            while True:
-                data = src.recv(65536)
-                if not data:
-                    break
-                dst.sendall(data)
-        except OSError:
+            while not self._stop.is_set():
+                ready, _, _ = select.select([client, upstream], [], [], 1)
+                for src in ready:
+                    data = src.recv(65536)
+                    if not data:
+                        return
+                    (upstream if src is client else client).sendall(data)
+        except (OSError, ValueError):
             pass
         finally:
-            try:
-                dst.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
+            for sock in (client, upstream):
+                if sock:
+                    sock.close()
 
 
 class CDP:
@@ -118,9 +112,12 @@ class CDP:
         self._id = itertools.count(1)
         self._events = []
 
-    def call(self, method, params=None, timeout=120):
+    def call(self, method, params=None, timeout=120, session_id=None):
         msg_id = next(self._id)
-        self.ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+        message = {"id": msg_id, "method": method, "params": params or {}}
+        if session_id:
+            message["sessionId"] = session_id
+        self.ws.send(json.dumps(message))
         deadline = time.time() + timeout
         while True:
             remaining = deadline - time.time()
@@ -136,6 +133,8 @@ class CDP:
                     raise RuntimeError(f"CDP {method}: {msg['error']}")
                 return msg.get("result", {})
             self._events.append(msg)
+            if len(self._events) > 2000:
+                del self._events[:1000]
 
     def eval(self, expression, await_promise=True, return_by_value=True, timeout=120):
         res = self.call("Runtime.evaluate", {
@@ -149,21 +148,84 @@ class CDP:
         return res.get("result", {}).get("value")
 
     def navigate(self, url, wait_until="domContentLoaded", timeout=90):
-        self.call("Page.navigate", {"url": url}, timeout=30)
+        self.call("Page.setLifecycleEventsEnabled", {"enabled": True})
+        self._events.clear()
+        result = self.call("Page.navigate", {"url": url}, timeout=30)
+        if result.get("errorText"):
+            raise RuntimeError(f"navigation failed: {result['errorText']}")
         if wait_until == "none":
             return
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        loader = result.get("loaderId")
+        if not loader:  # Same-document navigation.
+            return
+        deadline = time.monotonic() + timeout
+        wanted = "DOMContentLoaded" if wait_until == "domContentLoaded" else "load"
+        while time.monotonic() < deadline:
+            if any(e.get("method") == "Page.lifecycleEvent"
+                   and e.get("params", {}).get("loaderId") == loader
+                   and e.get("params", {}).get("name") == wanted for e in self._events):
+                return
+            # Drive the receive loop. Unlike readyState, the loader ID cannot refer
+            # to the old document immediately after Page.navigate.
+            self.call("Page.getFrameTree", timeout=min(10, max(1, deadline - time.monotonic())))
+            time.sleep(0.2)
+        raise TimeoutError(f"navigation did not reach {wait_until}")
+
+    @staticmethod
+    def walk_dom(node):
+        yield node
+        for child in node.get("children", []) + node.get("shadowRoots", []):
+            yield from CDP.walk_dom(child)
+        if node.get("contentDocument"):
+            yield from CDP.walk_dom(node["contentDocument"])
+
+    def click_challenge_checkbox(self):
+        """Use browser mouse input on an actual checkbox, including closed shadow DOM.
+
+        Returns False while a widget is still loading or has no interactive checkbox.
+        Does not fabricate tokens or bypass the site's verification endpoint.
+        """
+        self.call("DOM.enable")
+        root = self.call("DOM.getDocument", {"depth": -1, "pierce": True})["root"]
+        frames = []
+        for node in self.walk_dom(root):
+            attrs = dict(zip(node.get("attributes", [])[::2], node.get("attributes", [])[1::2]))
+            if node.get("nodeName") == "IFRAME" and "challenges.cloudflare.com/" in attrs.get("src", ""):
+                frames.append(node)
+        if not frames:
+            return False
+        targets = self.call("Target.getTargets")["targetInfos"]
+        for frame in frames:
+            attrs = dict(zip(frame["attributes"][::2], frame["attributes"][1::2]))
+            target = next((t for t in targets if t.get("type") == "iframe"
+                           and t.get("url") == attrs.get("src")), None)
+            if not target:
+                continue
+            sid = self.call("Target.attachToTarget", {"targetId": target["targetId"], "flatten": True})["sessionId"]
             try:
-                state = self.eval("document.readyState", timeout=20)
-                if wait_until == "domContentLoaded" and state in ("interactive", "complete"):
-                    return
-                if wait_until == "complete" and state == "complete":
-                    return
-            except Exception:
-                pass
-            time.sleep(0.5)
-        raise TimeoutError(f"navigate did not reach {wait_until}: {url}")
+                self.call("DOM.enable", session_id=sid)
+                inner = self.call("DOM.getDocument", {"depth": -1, "pierce": True}, session_id=sid)["root"]
+                for node in self.walk_dom(inner):
+                    a = dict(zip(node.get("attributes", [])[::2], node.get("attributes", [])[1::2]))
+                    if (node.get("nodeName") != "INPUT" or a.get("type") != "checkbox"
+                            or "checked" in a or "disabled" in a or a.get("aria-checked") == "true"):
+                        continue
+                    # Input quads are in the iframe viewport; the host page may
+                    # scale the 300x65 widget (the SAA page currently does).
+                    box = self.call("DOM.getBoxModel", {"nodeId": node["nodeId"]}, session_id=sid)["model"]["content"]
+                    host = self.call("DOM.getBoxModel", {"nodeId": frame["nodeId"]})["model"]["content"]
+                    size = self.call("Runtime.evaluate", {"expression": "[innerWidth, innerHeight]", "returnByValue": True}, session_id=sid)["result"]["value"]
+                    x = host[0] + ((box[0] + box[2]) / 2) * (host[2] - host[0]) / size[0]
+                    y = host[1] + ((box[1] + box[5]) / 2) * (host[5] - host[1]) / size[1]
+                    self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+                    time.sleep(0.1)
+                    self.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
+                    time.sleep(0.1)
+                    self.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
+                    return True
+            finally:
+                self.call("Target.detachFromTarget", {"sessionId": sid})
+        return False
 
     def js_fetch(self, url, method="GET", headers=None, body=None, timeout=120, raw=False):
         """Perform a fetch() from the current page origin, returning
@@ -208,9 +270,9 @@ class CDP:
 (() => {
   window.__saaCapture = [];
   window.__saaRequests = [];
-  const save = (url, text) => {
+  const save = (url, text, status) => {
     try {
-      window.__saaCapture.push({url: String(url), text: String(text || '')});
+      window.__saaCapture.push({url: String(url), text: String(text || ''), status: status});
       if (window.__saaCapture.length > 30) window.__saaCapture.shift();
     } catch (e) {}
   };
@@ -231,7 +293,7 @@ class CDP:
     } catch (e) {}
     this.__saaBody = body;
     this.addEventListener('load', () => {
-      try { save(this.__saaUrl || this.responseURL, this.responseText); } catch (e) {}
+      try { save(this.responseURL || this.__saaUrl, this.responseText, this.status); } catch (e) {}
     });
     return origSend.apply(this, arguments);
   };
@@ -242,7 +304,7 @@ class CDP:
       const arg = arguments[0];
       const url = typeof arg === 'string' ? arg : (arg && arg.url);
       const txt = await resp.clone().text();
-      save(url, txt);
+      save(resp.url || url, txt, resp.status);
     } catch (e) {}
     return resp;
   };
@@ -268,7 +330,7 @@ class CDP:
 
 
 class Chrome:
-    def __init__(self, profile_dir, port=19222, proxy=None, extra_args=()):
+    def __init__(self, profile_dir, port=19222, proxy=None, extra_args=(), swiftshader=True):
         self.profile_dir = os.path.abspath(profile_dir)
         self.port = port
         self.proxy_helper = None
@@ -287,14 +349,13 @@ class Chrome:
             "--disable-backgrounding-occluded-windows",
             "--disable-features=Translate,BackForwardCache,CalculateNativeWinOcclusion",
             "--enable-features=NetworkService",
-            # Software WebGL under Xvfb (Chrome 137+ requires explicit opt-in);
-            # Cloudflare Turnstile and Imperva reese84 check WebGL support.
-            "--enable-unsafe-swiftshader",
-            "--use-gl=angle",
-            "--use-angle=swiftshader",
             "--hide-scrollbars",
             "--mute-audio",
         ]
+        if swiftshader:
+            # Software WebGL under Xvfb (Chrome 137+ requires explicit opt-in);
+            # some challenges check WebGL support, while others flag SwiftShader.
+            cmd.extend(["--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"])
         if proxy:
             host, port_s, user, password = proxy
             self.proxy_helper = LocalProxyAuth(host, port_s, user, password).start()
@@ -304,9 +365,13 @@ class Chrome:
         cmd.append("about:blank")
         env = os.environ.copy()
         env.setdefault("DISPLAY", ":99")
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=open(
-            os.path.join(self.profile_dir, "chrome.log"), "a"), env=env)
-        self.cdp = self._connect()
+        self._log = open(os.path.join(self.profile_dir, "chrome.log"), "a")
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=self._log, env=env)
+        try:
+            self.cdp = self._connect()
+        except Exception:
+            self.close()
+            raise
 
     def _connect(self, timeout=45):
         deadline = time.time() + timeout
@@ -341,6 +406,7 @@ class Chrome:
                 pass
         if self.proxy_helper:
             self.proxy_helper.stop()
+        self._log.close()
 
     def __enter__(self):
         return self

@@ -1,0 +1,155 @@
+"""Complete daily coverage; failures are never converted into empty inventory."""
+import json
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
+
+
+def requested_dates(today, days):
+    """Inclusive today .. today+days; no undocumented airline-window truncation."""
+    if not 0 <= days <= 365:
+        raise ValueError("--days must be between 0 and 365")
+    return [today + timedelta(days=i) for i in range(days + 1)]
+
+
+def search_date(s, browser, origin, destination, date):
+    trip = browser.trip_flow(origin, destination, date)
+    deeplink = (trip.get("url") or s.AMADEUS_BASE + "Override.action") + "?" + urlencode(trip["params"])
+    browser.cdp.navigate(deeplink, wait_until="none", timeout=60)
+    fpr = s.wait_for_action(browser.cdp, "FlexPricerAwardAvailability.action", timeout=65)
+    if not fpr or s.is_blocked_page(fpr):
+        raise RuntimeError("Incapsula/FPR unresolved; no valid availability response")
+    codes = s.fpr_error_codes(fpr)
+    if codes:
+        if set(codes) == {"66002"}:
+            return [], [], "SAA FPR code 66002 for this requested date only"
+        raise RuntimeError("FPR error codes: " + ",".join(codes))
+    cells = s.parse_calendar(fpr)
+    data = fpr.get("data", {}).get("pageDefinitionConfig", {}).get("pageData", {})
+    if data.get("business", {}).get("Availability"):
+        availability = fpr
+    else:
+        params = s.dispatcher_params(fpr, date.isoformat())
+        if not params:
+            raise RuntimeError("FPR has neither Availability nor dispatcher parameters")
+        out = s.amadeus_post(browser.cdp, "FlexPricerAvailabilityDispatcherPui.action", params,
+                             jsessionid=fpr.get("sessionId"))
+        if out["status"] != 200:
+            raise RuntimeError(f"Dispatcher HTTP {out['status']}")
+        try:
+            availability = json.loads(out["body"])
+        except (ValueError, TypeError):
+            raise RuntimeError("Dispatcher returned non-JSON; possible challenge") from None
+        if s.is_blocked_page(availability):
+            raise RuntimeError("Dispatcher challenge/block")
+    flights, error = s.parse_availability(availability)
+    if error:
+        raise RuntimeError("Availability could not be verified: " + error)
+    if any(f["departureTime"][:10] != date.isoformat() for f in flights):
+        raise RuntimeError("Response date does not match requested date")
+    return flights, cells, "Validated SAA availability response"
+
+
+def flight_rows(origin, destination, flights):
+    rows = []
+    for fl in flights:
+        segs = fl["segments"]
+        rows.append((origin, destination, fl["departureTime"][:10], fl["cabin"], fl["rbd"],
+                     fl["miles"], fl["taxes"], fl["currency"], fl["seatsLeft"],
+                     ",".join(s["marketingCarrier"] + str(s["flightNumber"]) for s in segs),
+                     ",".join(sorted({s["operatingCarrier"] for s in segs})), len(segs),
+                     fl["departureTime"], fl["arrivalTime"], fl.get("duration"), json.dumps(fl)))
+    return rows
+
+
+def run_sweep(s, args):
+    routes = list(dict.fromkeys(r.strip().upper() for r in args.routes.split(",") if r.strip())) if args.routes else s.DEFAULT_ROUTES
+    if not routes or any(not s.re.fullmatch(r"[A-Z]{3}-[A-Z]{3}", r) for r in routes):
+        raise ValueError("Routes must be comma-separated ORG-DST airport pairs")
+    today = datetime.now(timezone.utc).date()
+    dates = requested_dates(today, args.days)
+    selected = dates[:args.limit_dates] if args.limit_dates else dates
+    db = s.DB()
+    run_id = db.start_run(routes, args.days)
+    stats = dict(anchors_ok=0, anchors_failed=0, dispatchers_ok=0,
+                 dispatchers_failed=0, flights_inserted=0, calendar_inserted=0)
+    browser = None
+    status = "partial" if len(selected) != len(dates) else "ok"
+    pm = s.ProxyManager(len(s.PROXIES), initial=args.proxy, cooldown=args.cooldown,
+                        max_uses=args.uses_per_proxy)
+    s.log(f"Run #{run_id}: {len(routes)} routes, UTC {today} through {dates[-1]} inclusive; "
+          f"{len(dates)} dates/route, testing {len(selected)}; both cabins")
+
+    def open_browser(index):
+        nonlocal browser
+        if browser:
+            browser.close()
+            browser = None
+        proxy = s.PROXIES[index]
+        s.log(f"Opening Chrome on proxy index {index}")
+        browser = s.SAABrowser(proxy=proxy, port=s.CDP_PORT)
+        browser.ensure_login()
+        pm.current = index
+        pm.uses[index] = 0
+
+    try:
+        # Append a manifest before touching the network. If interrupted or only
+        # testing, missing dates remain pending, not silently absent/no-seats.
+        for route in routes:
+            origin, destination = route.split("-")
+            for date in dates:
+                db.observe(run_id, origin, destination, date.isoformat(), "pending")
+        open_browser(pm.current)
+        for route in routes:
+            origin, destination = route.split("-")
+            for date in selected:
+                flights = cells = None
+                detail = "Not attempted"
+                for attempt in range(args.attempts):
+                    try:
+                        if browser is None or pm.uses[pm.current] >= pm.max_uses:
+                            open_browser(pm.next_proxy())
+                        flights, cells, detail = search_date(s, browser, origin, destination, date)
+                        pm.note_use()
+                        break
+                    except Exception as exc:
+                        # Do not log response bodies, ENC links, tokens or profile data.
+                        detail = str(exc)[:300]
+                        s.log(f"[{route} {date}] unresolved ({attempt + 1}/{args.attempts}): {detail}")
+                        flights = None
+                        if browser:
+                            browser.close()
+                            browser = None
+                        if attempt + 1 < args.attempts:
+                            open_browser(pm.next_proxy(blocked=True))
+                if flights is None:
+                    status = "partial"
+                    stats["anchors_failed"] += 1
+                    db.observe(run_id, origin, destination, date.isoformat(), "error", detail)
+                else:
+                    # Only store calendar quotes inside the explicitly requested horizon.
+                    cells = [cell for cell in cells if today.isoformat() <= cell[0] <= dates[-1].isoformat()]
+                    stats["calendar_inserted"] += db.add_calendar(run_id, origin, destination, cells)
+                    stats["flights_inserted"] += db.add_flights(run_id, flight_rows(origin, destination, flights))
+                    db.observe(run_id, origin, destination, date.isoformat(), "complete", detail, flights)
+                    stats["anchors_ok"] += 1
+                    stats["dispatchers_ok"] += int(not detail.startswith("SAA FPR code"))
+                    s.log(f"[{route} {date}] verified: {len(flights)} offers; {detail}")
+                if args.pace:
+                    time.sleep(args.pace)
+    except KeyboardInterrupt:
+        status = "interrupted"
+    except Exception as exc:
+        status = "error"
+        s.log(f"Run aborted: {type(exc).__name__}: {str(exc)[:300]}")
+    finally:
+        try:
+            if browser:
+                browser.close()
+        finally:
+            db.finish_run(run_id, status, **stats,
+                          notes=f"Daily inclusive coverage; {len(dates)} requested dates per route, "
+                                f"{len(selected)} selected. See search_observations for pending/error cells.")
+            db.close()
+            s.log(f"Run #{run_id} finished ({status}): {stats}")
+    return 0 if status == "ok" else 1

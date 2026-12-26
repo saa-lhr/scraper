@@ -1,0 +1,19 @@
+[Unit]
+Description=SAA Voyager session refresh between award sweeps
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chris
+Group=chris
+WorkingDirectory=/home/chris/saa_scraper
+ExecStart=/home/chris/saa_scraper/run.sh --keepalive
+Restart=on-failure
+RestartSec=30
+UMask=0077
+TimeoutStopSec=20
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
