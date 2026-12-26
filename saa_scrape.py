@@ -70,6 +70,7 @@ DEFAULT_ROUTES = ["LHR-BOS", "LHR-JFK", "LHR-IAD", "LHR-EWR",
                   "BOS-LHR", "JFK-LHR", "IAD-LHR", "EWR-LHR"]
 BOOKING_WINDOW = 358
 HORIZON_DAYS = 365
+MAX_REFRESH_CHAIN = 2  # ~30 min; then fresh Turnstile + OTP login
 CABINS = ("ECONOMY", "BUSINESS")
 STAR_RBD_TO_CABIN = {"X": "ECONOMY", "I": "BUSINESS", "O": "FIRST"}
 
@@ -327,8 +328,10 @@ class SAABrowser:
                                 body=json.dumps(payload) if payload is not None else None)
         return out
 
-    def _wait_turnstile(self, timeout=75):
+    def _wait_turnstile(self, timeout=100):
         deadline = time.time() + timeout
+        started = time.time()
+        triggered = False
         while time.time() < deadline:
             tok = self.cdp.eval("""(() => {
               const el = document.querySelector('input[name="cf-turnstile-response"]');
@@ -339,6 +342,10 @@ class SAABrowser:
             })()""")
             if tok:
                 return tok
+            # Some Turnstile modes wait for an explicit execute() call.
+            if not triggered and time.time() - started > 25:
+                triggered = True
+                self.cdp.eval("(() => { try { window.turnstile.execute(); } catch(e) {} })()")
             time.sleep(1)
         return None
 
@@ -348,7 +355,12 @@ class SAABrowser:
         self.cdp.navigate(MYVOYAGER_BASE + "/member/auth/login", wait_until="domContentLoaded", timeout=60)
         token = self._wait_turnstile()
         if not token:
-            raise RuntimeError("Cloudflare Turnstile token was not obtained")
+            diag = self.cdp.eval("""(() => ({
+              hasTurnstile: typeof window.turnstile,
+              widget: !!document.querySelector('input[name="cf-turnstile-response"]'),
+              iframes: document.querySelectorAll('iframe').length
+            }))()""")
+            raise RuntimeError(f"Cloudflare Turnstile token was not obtained ({diag})")
         login = self.myvoyager_api(
             "authservice/users/v2/login", "POST",
             {"object": {"membershipNumber": MEMBER_ID, "customerPassword": SAA_PASSWORD,
@@ -392,8 +404,9 @@ class SAABrowser:
         self.state["ps_token"] = ps_token
         self.state["refresh_token"] = tok_res["headers"].get("ps-refreshtoken")
         self.state["issued_at"] = time.time()
+        self.state["refreshes"] = 0
         self._load_profile(ps_token)
-        log("Login OK")
+        log("Login OK (OTP)")
         return True
 
     def _load_profile(self, ps_token):
@@ -413,11 +426,15 @@ class SAABrowser:
         self._save_state()
 
     def ensure_login(self):
+        """Renew the session without an OTP using single-use refresh tokens,
+        but bound the refresh chain so a fresh OTP login happens every ~30 min
+        (SAA's ps-token lives ~15 min per refresh; see taekusawardsearch CLAUDE.md)."""
         self.cdp.navigate(MYVOYAGER_BASE + "/member/dashboard", wait_until="domContentLoaded", timeout=60)
         tok = self.state.get("ps_token")
         rt = self.state.get("refresh_token")
         issued = self.state.get("issued_at") or 0
-        if tok and rt and time.time() - issued < 18 * 60:
+        refreshes = int(self.state.get("refreshes") or 0)
+        if tok and rt and refreshes < MAX_REFRESH_CHAIN and time.time() - issued < 18 * 60:
             ref = self.myvoyager_api(
                 "authservice/auth/refresh", "GET",
                 headers={"authorization": "Bearer " + tok, "refreshtoken": rt,
@@ -427,10 +444,13 @@ class SAABrowser:
                 self.state["ps_token"] = ref["headers"]["ps-token"]
                 self.state["refresh_token"] = ref["headers"].get("ps-refreshtoken")
                 self.state["issued_at"] = time.time()
+                self.state["refreshes"] = refreshes + 1
                 self._save_state()
-                log("Login refreshed without OTP")
+                log(f"Login refreshed without OTP ({self.state['refreshes']}/{MAX_REFRESH_CHAIN})")
                 return True
             log("Refresh token rejected; logging in with OTP")
+        elif refreshes >= MAX_REFRESH_CHAIN:
+            log(f"Refresh chain reached {MAX_REFRESH_CHAIN}; logging in with OTP")
         return self.full_login()
 
     @property
@@ -759,13 +779,24 @@ def run_sweep(args):
     status = "ok"
     try:
         def open_browser(px_idx):
+            """Start Chrome on a proxy and authenticate, rotating on login failure."""
             nonlocal browser
-            if browser:
-                browser.close()
-            px = PROXIES[px_idx % len(PROXIES)]
-            log(f"Starting Chrome via residential proxy {px[0]}:{px[1]}")
-            browser = SAABrowser(proxy=px, port=CDP_PORT + (px_idx % 3))
-            browser.ensure_login()
+            for attempt in range(len(PROXIES)):
+                idx = (px_idx + attempt) % len(PROXIES)
+                if browser:
+                    browser.close()
+                    browser = None
+                px = PROXIES[idx]
+                log(f"Starting Chrome via residential proxy {px[0]}:{px[1]}")
+                browser = SAABrowser(proxy=px, port=CDP_PORT + (idx % 3))
+                try:
+                    browser.ensure_login()
+                    pm.current = idx
+                    pm.uses[idx] = 0
+                    return
+                except Exception as e:
+                    log(f"Login failed on {px[0]} (attempt {attempt + 1}/{len(PROXIES)}): {e}")
+            raise RuntimeError("Could not log in on any residential proxy")
 
         open_browser(pm.current)
         visited = set()

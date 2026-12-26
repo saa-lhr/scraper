@@ -287,6 +287,11 @@ class Chrome:
             "--disable-backgrounding-occluded-windows",
             "--disable-features=Translate,BackForwardCache,CalculateNativeWinOcclusion",
             "--enable-features=NetworkService",
+            # Software WebGL under Xvfb (Chrome 137+ requires explicit opt-in);
+            # Cloudflare Turnstile and Imperva reese84 check WebGL support.
+            "--enable-unsafe-swiftshader",
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
             "--hide-scrollbars",
             "--mute-audio",
         ]
