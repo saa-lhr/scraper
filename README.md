@@ -25,11 +25,27 @@ requesting a date does not guarantee the airline offers inventory that far out.
   the same process lock as the scraper. It never initiates OTP logins. Without
   the keeper, a four-times-daily cron job cannot maintain a short-lived session
   during six-hour idle gaps. During sweeps, searches renew due tokens themselves.
-* **Incapsula:** Chrome loads the fresh tripFlow deeplink and runs the site's
-  real JavaScript/cookie flow. Login and search use the existing Linux-login /
-  recorded-macOS-booking UA settings; those settings are not a universal solve.
-  A blocked, missing, malformed or non-2xx response is an error, not zero seats.
-  Image CAPTCHA escalation is not guaranteed to be solved.
+* **Imperva/reese84:** `imperva.py` explicitly navigates a protected booking
+  bootstrap page without an ENC link, executes the site's sensor in Chrome,
+  observes its HTTP 200 token response, and requires the returned token to match
+  the browser's installed `reese84` cookie. No sensor payloads are fabricated.
+  Chrome durable network buffers preserve the sensor response across the site's
+  automatic navigation. Merely finding an old cookie is not a successful solve.
+  A protected Amadeus HTTP 200/structured-JSON response then verifies acceptance.
+  Renewal uses the server's `renewInSec`, with a small safety margin.
+* **Recovery:** after a recoverable booking failure, obtain a fresh cookie and
+  fresh tripFlow link on the **same browser/proxy**, once, before considering
+  rotation. Separate persistent profiles per proxy avoid carrying cookies across
+  exits. Proactive rotation is disabled by default (`--uses-per-proxy 0`).
+  Login/search retain the Linux-login / recorded-macOS-booking UA settings;
+  these settings are not a universal solve.
+* **Diagnostics:** hCAPTCHA markup, an explicit Imperva iframe/incident page,
+  reese84 challenge HTML, HTTP 403/429, network failures and missing actions
+  have distinct classifications. A normal page's Imperva sensor SCRIPT is not
+  treated as a block. JSON/HTML/screenshots are stored privately (0700 directory,
+  0600 files) in `imperva-evidence/`; logs do not print cookie/bearer values.
+  hCAPTCHA escalation is recorded, not claimed solved. Blocked/missing/malformed
+  responses remain errors, never zero seats.
 
 A successful refresh does not promise six-month session survival. Server-side
 revocation, refresh rejection or a prolonged outage can require Turnstile + OTP
@@ -57,17 +73,25 @@ CDP is local-only. State files and the wrapper's new runtime files are private.
 ./run.sh
 
 # Bounded live control / chosen date, not a complete sweep:
-xvfb-run -a python3 smoke.py --force-refresh LHR-JFK:2027-03-17
+xvfb-run -a python3 smoke.py --fresh-cookie-each-case LHR-JFK:2027-03-17
+
+# Resume a stopped run without throwing away its verified dates/history:
+./run.sh --resume-run 19
 
 # Offline regression tests:
-python3 -m unittest -q test_scraper
+python3 -m unittest -q test_scraper test_imperva
 ```
 
 Overlapping sweeps are rejected with exit 75. A run with any failed or untested
 date is `partial` (nonzero exit), never `ok`. Fatal startup/login is `error`.
-Retries are bounded (`--attempts`, default 2); proxy challenges use cooldowns.
+Retries are bounded (`--attempts`, default 2), with one same-session cookie
+recovery per attempt. Only classified protection failures trigger proxy
+cooldown; cooldown waits cooperatively renew due bearer tokens.
+`--resume-run` reuses a complete daily manifest in an existing run, retaining
+verified dates and retrying pending/error dates. It appends observations/offers;
+only run metadata is updated. Never start it alongside another account job.
 Useful options: `--routes`, `--days` (0–365), `--limit-dates`, `--proxy`,
-`--uses-per-proxy`, `--cooldown`, `--pace`.
+`--uses-per-proxy`, `--cooldown`, `--pace`, `--resume-run`.
 
 ### Scheduling on the VPS
 
@@ -103,6 +127,7 @@ TZ=UTC
 
 ```sh
 python3 query.py --coverage
+python3 query.py --coverage --run-id 19  # explicitly inspect a resumed run
 python3 query.py --summary
 python3 query.py --latest 30
 ```
@@ -122,3 +147,11 @@ LHR–JFK 2027-03-17 and LHR–BOS 2027-12-26 returned genuine Amadeus code 6600
 These checks establish that the path can return inventory; they do not establish
 availability for every requested transatlantic date, business-cabin success, or
 a completed six-route year-long sweep.
+
+The later explicit-bootstrap repair verified **two fresh mints from an initially
+cookie-free Chrome profile**, with a different token on the second mint. In the
+deployed acceptance check, `--fresh-cookie-each-case` again required fresh sensor
+HTTP 200 responses and matching cookies, followed by protected Amadeus JSON:
+JNB–CPT 2027-01-06 returned 4 economy offers; LHR–JFK 2027-02-08 and LHR–BOS
+2027-12-20 returned code 66002. No paid solver was used. These are acquisition
+and search-path checks, not a guarantee against every future block/hCAPTCHA.

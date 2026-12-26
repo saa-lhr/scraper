@@ -5,6 +5,10 @@ state.json
 saa_awards.db
 saa_awards.db-*
 chrome_profile/
+chrome_profiles/
+imperva-evidence/
+imperva-stage/
+imperva_inspect.py
 *.log
 .run.lock
 __pycache__/

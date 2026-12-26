@@ -146,8 +146,8 @@ class Parsing(unittest.TestCase):
     def test_fpr_66002_applies_only_to_requested_date(self):
         browser = Mock()
         browser.trip_flow.return_value = {"params": {"ENC": "test"}}
-        with patch.object(s, "wait_for_action", return_value=page(errors=[{"code": "66002"}])):
-            flights, cells, _ = sweep.search_date(s, browser, "LHR", "JFK", date(2027, 1, 2))
+        browser.imperva.wait_action.return_value = page(errors=[{"code": "66002"}])
+        flights, cells, _ = sweep.search_date(s, browser, "LHR", "JFK", date(2027, 1, 2))
         self.assertEqual((flights, cells), ([], []))
 
 
@@ -199,6 +199,34 @@ class Coverage(unittest.TestCase):
         result, run, rows = self.run_fake(1, 0, False)
         self.assertEqual((result, run), (0, "ok"))
         self.assertEqual(sum(r[2] == "no_seats" for r in rows), 4)
+
+    def test_resume_retains_verified_dates_and_retries_errors_without_new_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "history.db")
+            original_db = s.DB
+            db = original_db(path)
+            run_id = db.start_run(["LHR-JFK"], 1)
+            days = sweep.requested_dates(datetime.now(timezone.utc).date(), 1)
+            for day in days:
+                db.observe(run_id, "LHR", "JFK", day.isoformat(), "pending")
+            db.observe(run_id, "LHR", "JFK", days[0].isoformat(), "complete", "prior verified response")
+            db.observe(run_id, "LHR", "JFK", days[1].isoformat(), "error", "prior failure")
+            db.finish_run(run_id, "interrupted")
+            before = db.conn.execute("SELECT COUNT(*) FROM search_observations WHERE departure_date=?", (days[0].isoformat(),)).fetchone()[0]
+            db.close()
+            args = SimpleNamespace(routes=None, days=365, limit_dates=0, proxy=0, cooldown=0,
+                                   uses_per_proxy=0, attempts=1, pace=0, resume_run=run_id)
+            with patch.object(s, "DB", side_effect=lambda: original_db(path)), patch.object(s, "SAABrowser"), \
+                 patch.object(s, "PROXIES", [("x", 1, "u", "p")]), patch.object(s, "log"), \
+                 patch.object(sweep, "search_date", return_value=([], [], "SAA FPR code 66002")) as search:
+                self.assertEqual(sweep.run_sweep(s, args), 0)
+            self.assertEqual(search.call_count, 1)
+            self.assertEqual(search.call_args.args[-1], days[1])
+            db = original_db(path)
+            self.assertEqual(db.conn.execute("SELECT COUNT(*) FROM scrape_runs").fetchone()[0], 1)
+            self.assertEqual(db.conn.execute("SELECT status FROM scrape_runs").fetchone()[0], "ok")
+            self.assertEqual(db.conn.execute("SELECT COUNT(*) FROM search_observations WHERE departure_date=?", (days[0].isoformat(),)).fetchone()[0], before)
+            db.close()
 
     def test_offer_snapshots_are_preserved_across_runs(self):
         db = s.DB(":memory:")

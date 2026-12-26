@@ -17,6 +17,7 @@ Usage:
 """
 import argparse
 import fcntl
+import hashlib
 import imaplib
 import json
 import os
@@ -32,6 +33,7 @@ from urllib.parse import unquote, urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdp import Chrome
+from imperva import ImpervaBrowser
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -322,12 +324,19 @@ def fetch_otp(dt_sent, timeout=70):
 # ---------------------------------------------------------------------------
 class SAABrowser:
     def __init__(self, proxy=None, port=CDP_PORT):
-        self.chrome = Chrome(PROFILE_DIR, port=port, proxy=proxy, swiftshader=False)
+        # Never carry a reese84 cookie across different proxy identities.
+        identity = "direct" if proxy is None else hashlib.sha256(
+            (str(proxy[0]) + ":" + str(proxy[1]) + "|" + str(proxy[2])).encode()).hexdigest()[:12]
+        root = os.path.join(HOME, "chrome_profiles")
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        os.chmod(root, 0o700)
+        self.chrome = Chrome(os.path.join(root, identity), port=port, proxy=proxy, swiftshader=False)
         self.cdp = self.chrome.cdp
-        self.cdp.call("Network.enable")
+        self.cdp.call("Network.enable", {"maxTotalBufferSize": 64000000, "maxResourceBufferSize": 8000000, "enableDurableMessages": True})
         self.cdp.call("Runtime.enable")
         self.set_linux_ua()
         self.state = self._load_state()
+        self.imperva = ImpervaBrowser(self.cdp, log, os.path.join(HOME, "imperva-evidence"))
 
     def set_linux_ua(self):
         self.cdp.call("Emulation.setTimezoneOverride", {"timezoneId": BROWSER_TZ})
@@ -826,22 +835,24 @@ class ProxyManager:
         now = time.time()
         return [i for i in range(self.count) if self.cooled_until[i] <= now]
 
-    def mark_blocked(self, idx):
+    def mark_blocked(self, idx, reason="request failure"):
         i = idx % self.count
         self.cooled_until[i] = time.time() + self.cooldown
         self.uses[i] = 0
-        log(f"Proxy {PROXIES[i][0]} cooling down for {self.cooldown}s (Imperva challenge)")
+        log(f"Proxy index {i} cooling down for {self.cooldown}s ({reason})")
 
-    def next_proxy(self, blocked=False):
+    def next_proxy(self, blocked=False, reason="request failure"):
         if blocked:
-            self.mark_blocked(self.current)
+            self.mark_blocked(self.current, reason)
         free = self.available()
         if not free:
-            wait = min(self.cooled_until) - time.time()
-            log(f"All proxies cooling down; waiting {wait:.0f}s")
-            time.sleep(min(wait, 900))
-            free = self.available() or list(range(self.count))
-            self.uses = [0] * self.count
+            log(f"All proxies cooling down; waiting {max(0, min(self.cooled_until) - time.time()):.0f}s")
+            while not free:
+                # Cooperatively renew bearer tokens during long cooldowns.
+                if getattr(self, "wait_hook", None):
+                    self.wait_hook()
+                time.sleep(min(30, max(0.1, min(self.cooled_until) - time.time())))
+                free = self.available()
         # Prefer the least-used free proxy, excluding the current one when rotating.
         others = [i for i in free if i != self.current] or free
         others.sort(key=lambda i: (self.uses[i], self.cooled_until[i], i))
@@ -891,7 +902,8 @@ def main():
     p.add_argument("--keepalive", action="store_true", help="Keep rotating existing session between scheduled sweeps; no OTPs")
     p.add_argument("--proxy", type=int, default=0, help="Initial proxy index (0-2)")
     p.add_argument("--cooldown", type=int, default=600, help="Seconds to cool down a proxy after an Imperva challenge")
-    p.add_argument("--uses-per-proxy", type=int, default=8, help="Anchors per proxy before proactive rotation")
+    p.add_argument("--uses-per-proxy", type=int, default=0, help="Proactive rotation after N dates; 0 keeps a verified browser/proxy identity")
+    p.add_argument("--resume-run", type=int, help="Resume an interrupted/partial run, retrying pending/error dates only")
     p.add_argument("--pace", type=float, default=1.0, help="Seconds between daily searches")
     args = p.parse_args()
     if not CONFIG or not PROXIES:

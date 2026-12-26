@@ -14,6 +14,7 @@ def main():
     p.add_argument("cases", nargs="+", help="ORG-DST:YYYY-MM-DD")
     p.add_argument("--proxy", type=int, default=0)
     p.add_argument("--force-refresh", action="store_true")
+    p.add_argument("--fresh-cookie-each-case", action="store_true", help="Clear only reese84 before each case to verify fresh browser minting")
     args = p.parse_args()
     cases = []
     for case in args.cases:
@@ -34,6 +35,8 @@ def main():
             browser.ensure_login(force_refresh=args.force_refresh)
             for o, d, dt in cases:
                 try:
+                    if args.fresh_cookie_each_case:
+                        browser.imperva.clear_cookie()
                     flights, cells, detail = search_date(s, browser, o, d, dt)
                     inserted += db.add_flights(run_id, flight_rows(o, d, flights))
                     db.add_calendar(run_id, o, d, cells)

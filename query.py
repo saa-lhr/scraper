@@ -10,7 +10,8 @@ DB = str(Path(__file__).with_name("saa_awards.db"))
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--db", default=DB, help="SQLite history path")
-    p.add_argument("--coverage", action="store_true", help="Latest status per route/date/cabin in the latest run")
+    p.add_argument("--coverage", action="store_true", help="Latest status per route/date/cabin in the selected run")
+    p.add_argument("--run-id", type=int, help="Run to inspect, including an older resumed run (default: latest created run)")
     p.add_argument("--route", help="Filter by route, e.g. LHR-JFK")
     p.add_argument("--cabin", help="Filter by cabin: ECONOMY or BUSINESS")
     p.add_argument("--last-runs", type=int, default=3, help="Show latest N run summaries")
@@ -19,6 +20,7 @@ def main():
     a = p.parse_args()
     c = sqlite3.connect(Path(a.db).resolve().as_uri() + "?mode=ro", uri=True)
     c.row_factory = sqlite3.Row
+    selected_run = a.run_id if a.run_id is not None else c.execute("SELECT MAX(id) FROM scrape_runs").fetchone()[0]
     print("=== RUNS ===")
     for r in c.execute("SELECT * FROM scrape_runs ORDER BY id DESC LIMIT ?", (a.last_runs,)):
         print(dict(r))
@@ -31,8 +33,8 @@ def main():
         params.append(a.cabin.upper())
     w = ("WHERE " + " AND ".join(where)) if where else ""
     if a.coverage:
-        print("=== LATEST RUN COVERAGE (pending/error is NOT no seats) ===")
-        last = c.execute("SELECT MAX(id) FROM scrape_runs").fetchone()[0]
+        print(f"=== RUN {selected_run} COVERAGE (pending/error is NOT no seats) ===")
+        last = selected_run
         for r in c.execute("""SELECT origin, destination, cabin, status, COUNT(*) AS dates
             FROM search_observations WHERE id IN (
                 SELECT MAX(id) FROM search_observations WHERE run_id=?
@@ -40,8 +42,8 @@ def main():
             GROUP BY origin, destination, cabin, status ORDER BY 1,2,3,4""", (last,)):
             print(dict(r))
     if a.summary:
-        print("=== LATEST RUN BEST PRICE PER ROUTE/DATE/CABIN ===")
-        last = c.execute("SELECT MAX(id) FROM scrape_runs").fetchone()[0]
+        print(f"=== RUN {selected_run} BEST PRICE PER ROUTE/DATE/CABIN ===")
+        last = selected_run
         if last:
             best = {}
             for r in c.execute(f"SELECT * FROM award_flights WHERE run_id=? {w.replace('WHERE','AND') if w else ''}", [last] + params):

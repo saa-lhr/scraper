@@ -4,6 +4,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
+from imperva import ImpervaError
+
 
 def requested_dates(today, days):
     """Inclusive today .. today+days; no undocumented airline-window truncation."""
@@ -13,12 +15,29 @@ def requested_dates(today, days):
 
 
 def search_date(s, browser, origin, destination, date):
+    """One bounded recovery on the SAME browser/proxy before any rotation."""
+    protection = browser.imperva
+    for recovery in range(2):
+        try:
+            protection.bootstrap(force=bool(recovery))
+            return _search_date_once(s, browser, origin, destination, date)
+        except ImpervaError as error:
+            try:
+                artifact = protection.evidence(error)
+            except Exception:
+                artifact = None
+            s.log(f"Imperva diagnosis: {error.kind}; HTTP={error.status}; evidence={artifact or 'capture unavailable'}")
+            if recovery == 0 and error.recoverable:
+                s.log("Renewing reese84 on the same proxy/browser, then minting a fresh tripFlow link")
+                continue
+            raise ImpervaError(error.kind, error.status, artifact) from None
+
+
+def _search_date_once(s, browser, origin, destination, date):
     trip = browser.trip_flow(origin, destination, date)
     deeplink = (trip.get("url") or s.AMADEUS_BASE + "Override.action") + "?" + urlencode(trip["params"])
-    browser.cdp.navigate(deeplink, wait_until="none", timeout=60)
-    fpr = s.wait_for_action(browser.cdp, "FlexPricerAwardAvailability.action", timeout=65)
-    if not fpr or s.is_blocked_page(fpr):
-        raise RuntimeError("Incapsula/FPR unresolved; no valid availability response")
+    browser.imperva.navigate(deeplink)
+    fpr = browser.imperva.wait_action("FlexPricerAwardAvailability.action", timeout=65)
     codes = s.fpr_error_codes(fpr)
     if codes:
         if set(codes) == {"66002"}:
@@ -34,14 +53,7 @@ def search_date(s, browser, origin, destination, date):
             raise RuntimeError("FPR has neither Availability nor dispatcher parameters")
         out = s.amadeus_post(browser.cdp, "FlexPricerAvailabilityDispatcherPui.action", params,
                              jsessionid=fpr.get("sessionId"))
-        if out["status"] != 200:
-            raise RuntimeError(f"Dispatcher HTTP {out['status']}")
-        try:
-            availability = json.loads(out["body"])
-        except (ValueError, TypeError):
-            raise RuntimeError("Dispatcher returned non-JSON; possible challenge") from None
-        if s.is_blocked_page(availability):
-            raise RuntimeError("Dispatcher challenge/block")
+        availability = browser.imperva.check_response(out)
     flights, error = s.parse_availability(availability)
     if error:
         raise RuntimeError("Availability could not be verified: " + error)
@@ -66,13 +78,49 @@ def run_sweep(s, args):
     routes = list(dict.fromkeys(r.strip().upper() for r in args.routes.split(",") if r.strip())) if args.routes else s.DEFAULT_ROUTES
     if not routes or any(not s.re.fullmatch(r"[A-Z]{3}-[A-Z]{3}", r) for r in routes):
         raise ValueError("Routes must be comma-separated ORG-DST airport pairs")
-    today = datetime.now(timezone.utc).date()
-    dates = requested_dates(today, args.days)
-    selected = dates[:args.limit_dates] if args.limit_dates else dates
     db = s.DB()
-    run_id = db.start_run(routes, args.days)
-    stats = dict(anchors_ok=0, anchors_failed=0, dispatchers_ok=0,
-                 dispatchers_failed=0, flights_inserted=0, calendar_inserted=0)
+    resumed = getattr(args, "resume_run", None)
+    completed = set()
+    if resumed:
+        try:
+            row = db.conn.execute("SELECT routes, days_requested, status FROM scrape_runs WHERE id=?", (resumed,)).fetchone()
+            if not row:
+                raise ValueError("Unknown run ID")
+            original_routes = row[0].split(",")
+            if args.routes and routes != original_routes:
+                raise ValueError("Resume routes must match the original run")
+            routes = original_routes
+            latest = db.conn.execute("""SELECT origin, destination, departure_date, cabin, status
+                FROM search_observations WHERE id IN (
+                  SELECT MAX(id) FROM search_observations WHERE run_id=?
+                  GROUP BY origin,destination,departure_date,cabin)""", (resumed,)).fetchall()
+            dates = sorted({datetime.strptime(r[2], "%Y-%m-%d").date() for r in latest})
+            if (not dates or len(dates) != row[1] + 1 or
+                    len(latest) != len(routes) * len(dates) * len(s.CABINS) or
+                    dates != requested_dates(dates[0], row[1])):
+                raise ValueError("Run has no complete daily manifest; cannot safely resume")
+            cells = {}
+            for origin, destination, day, cabin, outcome in latest:
+                cells.setdefault((origin + "-" + destination, day), {})[cabin] = outcome
+            completed = {key for key, cabins in cells.items() if set(cabins) == set(s.CABINS)
+                         and all(value in ("available", "no_seats") for value in cabins.values())}
+            run_id = resumed
+            db.conn.execute("UPDATE scrape_runs SET status='running', finished_at=NULL WHERE id=?", (run_id,))
+            db.conn.commit()
+            today = dates[0]
+            s.log(f"Resuming run #{run_id}; retaining {len(completed)} verified dates and all historical rows")
+        except BaseException:
+            db.close()
+            raise
+    else:
+        today = datetime.now(timezone.utc).date()
+        dates = requested_dates(today, args.days)
+        run_id = db.start_run(routes, args.days)
+    selected = dates[:args.limit_dates] if args.limit_dates else dates
+    stats = dict(anchors_ok=len(completed), anchors_failed=0, dispatchers_ok=0,
+                 dispatchers_failed=0,
+                 flights_inserted=db.conn.execute("SELECT COUNT(*) FROM award_flights WHERE run_id=?", (run_id,)).fetchone()[0],
+                 calendar_inserted=db.conn.execute("SELECT COUNT(*) FROM calendar_prices WHERE run_id=?", (run_id,)).fetchone()[0])
     browser = None
     status = "partial" if len(selected) != len(dates) else "ok"
     pm = s.ProxyManager(len(s.PROXIES), initial=args.proxy, cooldown=args.cooldown,
@@ -92,22 +140,35 @@ def run_sweep(s, args):
         pm.current = index
         pm.uses[index] = 0
 
+    def renew_during_wait():
+        state = s.SAABrowser._load_state()
+        if state.get("refresh_token") and time.time() - state.get("issued_at", 0) >= s.REFRESH_AFTER:
+            if browser is None:
+                open_browser(pm.current)
+            else:
+                browser.ensure_login()
+
+    pm.wait_hook = renew_during_wait
+
     try:
         # Append a manifest before touching the network. If interrupted or only
         # testing, missing dates remain pending, not silently absent/no-seats.
-        for route in routes:
-            origin, destination = route.split("-")
-            for date in dates:
-                db.observe(run_id, origin, destination, date.isoformat(), "pending")
+        if not resumed:
+            for route in routes:
+                origin, destination = route.split("-")
+                for date in dates:
+                    db.observe(run_id, origin, destination, date.isoformat(), "pending")
         open_browser(pm.current)
         for route in routes:
             origin, destination = route.split("-")
             for date in selected:
+                if (route, date.isoformat()) in completed:
+                    continue
                 flights = cells = None
                 detail = "Not attempted"
                 for attempt in range(args.attempts):
                     try:
-                        if browser is None or pm.uses[pm.current] >= pm.max_uses:
+                        if browser is None or (pm.max_uses and pm.uses[pm.current] >= pm.max_uses):
                             open_browser(pm.next_proxy())
                         flights, cells, detail = search_date(s, browser, origin, destination, date)
                         pm.note_use()
@@ -120,8 +181,11 @@ def run_sweep(s, args):
                         if browser:
                             browser.close()
                             browser = None
+                        blocked = isinstance(exc, ImpervaError) and exc.cooldown
+                        if blocked:
+                            pm.mark_blocked(pm.current, reason=exc.kind)
                         if attempt + 1 < args.attempts:
-                            open_browser(pm.next_proxy(blocked=True))
+                            open_browser(pm.next_proxy())
                 if flights is None:
                     status = "partial"
                     stats["anchors_failed"] += 1
