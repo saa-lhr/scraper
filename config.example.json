@@ -1,0 +1,12 @@
+{
+  "member_id": "YOUR_SAA_VOYAGER_NUMBER",
+  "saa_password": "YOUR_SAA_VOYAGER_PASSWORD",
+  "email": "saa1@crhome.us",
+  "imap_server": "sunfire.mxrouting.net",
+  "imap_password": "YOUR_IMAP_PASSWORD",
+  "proxies": [
+    ["HOST1", "PORT1", "USER", "PASSWORD"],
+    ["HOST2", "PORT2", "USER", "PASSWORD"],
+    ["HOST3", "PORT3", "USER", "PASSWORD"]
+  ]
+}
