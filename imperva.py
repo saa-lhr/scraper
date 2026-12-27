@@ -14,6 +14,9 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
+from hcaptcha import HcaptchaFlow, parse_challenge
+from nonecap import NoneCapError
+
 BOOK_ORIGIN = "https://book.flysaa.com"
 BOOTSTRAP_URL = BOOK_ORIGIN + "/plnext/flysaaAwardDX/Override.action"
 ACTION_NAMES = ("FlexPricerAwardAvailability.action", "FlexPricerAvailabilityDispatcherPui.action")
@@ -54,7 +57,7 @@ class ImpervaError(RuntimeError):
 
     @property
     def cooldown(self):
-        return self.kind in {"hcaptcha", "rate_limit", "imperva_block", "http_forbidden", "sensor_rejected", "reese84"}
+        return self.kind in {"hcaptcha", "rate_limit", "imperva_block", "http_forbidden", "sensor_rejected", "reese84", "hcaptcha_rejected", "hcaptcha_solver_failed"}
 
     @property
     def recoverable(self):
@@ -62,7 +65,7 @@ class ImpervaError(RuntimeError):
 
 
 class ImpervaBrowser:
-    def __init__(self, cdp, log, evidence_dir, timeout=75):
+    def __init__(self, cdp, log, evidence_dir, timeout=75, *, solver=None, proxy=None, get_user_agent=None, set_user_agent=None):
         self.cdp, self.log = cdp, log
         self.evidence_dir = Path(evidence_dir)
         self.timeout = timeout
@@ -72,6 +75,12 @@ class ImpervaBrowser:
         self.sensor_received_at = None
         self.renew_seconds = None
         self.cookie_verified = False
+        self.solver = solver
+        self.pending_captcha = None
+        self.captcha_attempts = 0
+        self.solver_error = None
+        self.hcaptcha = HcaptchaFlow(cdp, solver, proxy, get_user_agent, set_user_agent, log,
+                                     before_resubmit=self._reset_network) if solver else None
         self._reset_network()
 
     def _reset_network(self):
@@ -162,9 +171,9 @@ class ImpervaBrowser:
                 elif status >= 400 or (isinstance(obj, dict) and obj.get("error")):
                     self.sensor_failure = ImpervaError("rate_limit" if status == 429 else "sensor_rejected", status)
             if action:
-                self.actions[action] = {"status": status, "json": obj, "text": text}
+                self.actions[action] = {"status": status, "json": obj, "text": text, "url": request["url"]}
             if request.get("type") == "Document":
-                self.document = {"status": status, "json": obj, "text": text}
+                self.document = {"status": status, "json": obj, "text": text, "url": request["url"]}
             if obj is None and ("<html" in text.lower() or "pardon our interruption" in text.lower()):
                 self.last_html = text
             self.finished.discard(rid)
@@ -172,9 +181,45 @@ class ImpervaBrowser:
         self.failures = self.failures[-10:]
         self.sensor_statuses = self.sensor_statuses[-10:]
 
+    def _captcha_feedback(self, outcome, reason):
+        if self.pending_captcha:
+            result, self.pending_captcha = self.pending_captcha, None
+            self.solver.feedback(result.id, outcome, reason)
+
+    def _solve_hcaptcha(self, response):
+        self._captcha_feedback("rejected", "hcaptcha_reappeared")
+        if not self.hcaptcha:
+            raise ImpervaError("hcaptcha", response.get("status"))
+        if self.captcha_attempts >= 1:
+            raise ImpervaError("hcaptcha_rejected", response.get("status"))
+        try:
+            parent_url = self.cdp.eval("location.href")
+            challenge = parse_challenge(response["text"], response.get("url") or parent_url, parent_url=parent_url)
+            self.captcha_attempts += 1
+            self.log("NoneCap: solving fresh hCAPTCHA on the same proxy/browser")
+            self.pending_captcha = self.hcaptcha.submit(challenge)
+        except NoneCapError as error:
+            self.solver_error = error.code
+            self.log(f"NoneCap: {error.code}; HTTP={error.status}")
+            raise ImpervaError("hcaptcha_solver_failed", error.status) from None
+
+    def _verify_cookie(self):
+        if self.cookie_verified and self.cookie_values() == {self.token}:
+            return
+        if self.pending_captcha and self.cookie_values():
+            # Some verification flows exchange the cookie. The protected backend
+            # response proves acceptance; require a fresh sensor mint next time.
+            self.cookie_verified = False
+            self.token = None
+            self.renew_at = 0
+            self.log("Imperva: cookie exchanged during captcha verification; fresh sensor mint required before next search")
+            return
+        raise ImpervaError("cookie_missing")
+
     def bootstrap(self, force=False):
         if not force and self.cookie_verified and time.monotonic() < self.renew_at and self.cookie_values() == {self.token}:
             return
+        self.captcha_attempts = 0
         self.clear_cookie()
         self.sensor_status = None
         self.sensor_received_at = None
@@ -190,12 +235,19 @@ class ImpervaBrowser:
                 return
             if self.sensor_failure:
                 raise self.sensor_failure
-            if self.document and classify(self.document["status"], self.document["text"]) in {"hcaptcha", "rate_limit"}:
-                raise ImpervaError(classify(self.document["status"], self.document["text"]), self.document["status"])
+            if self.document:
+                kind = classify(self.document["status"], self.document["text"])
+                if kind == "hcaptcha":
+                    self._solve_hcaptcha(self.document)
+                    deadline = time.monotonic() + self.timeout
+                    continue
+                if kind == "rate_limit":
+                    raise ImpervaError(kind, self.document["status"])
             time.sleep(0.3)
         raise ImpervaError("transport" if self.failures and not self.sensor_statuses else "sensor_timeout")
 
     def navigate(self, url):
+        self.captcha_attempts = 0
         self._reset_network()
         self.cdp.navigate(url, wait_until="none")
 
@@ -208,23 +260,36 @@ class ImpervaBrowser:
                 status, obj = response["status"], response["json"]
                 if status != 200 or not isinstance(obj, dict):
                     self.last_html = response["text"] if obj is None else self.last_html
-                    raise ImpervaError(classify(status, response["text"]), status)
+                    kind = classify(status, response["text"])
+                    if kind == "hcaptcha":
+                        self._solve_hcaptcha(response)
+                        deadline = time.monotonic() + timeout
+                        continue
+                    self._captcha_feedback("error" if status == 429 or status >= 500 else "unknown", kind)
+                    raise ImpervaError(kind, status)
                 data = obj.get("data")
                 config = data.get("pageDefinitionConfig") if isinstance(data, dict) else None
                 page = config.get("pageData") if isinstance(config, dict) else None
                 if not isinstance(page, dict) or not ("business" in page or "errorList" in page):
                     raise ImpervaError("unexpected_response", status)
-                if not self.cookie_verified or self.cookie_values() != {self.token}:
-                    raise ImpervaError("cookie_missing")
+                self._verify_cookie()
+                self._captcha_feedback("accepted", "protected_amadeus_json")
                 self.protected_accepted = True
-                self.log("Imperva: protected Amadeus response HTTP 200/JSON accepted with verified reese84 cookie")
+                proof = "verified reese84 cookie" if self.cookie_verified else "captcha-verified session"
+                self.log(f"Imperva: protected Amadeus response HTTP 200/JSON accepted with {proof}")
                 obj["_status"] = status
                 return obj
             if self.document:
                 kind = classify(self.document["status"], self.document["text"])
-                if kind in {"hcaptcha", "rate_limit", "reese84", "imperva_block", "http_forbidden"}:
+                if kind == "hcaptcha":
+                    self._solve_hcaptcha(self.document)
+                    deadline = time.monotonic() + timeout
+                    continue
+                if kind in {"rate_limit", "reese84", "imperva_block", "http_forbidden"}:
+                    self._captcha_feedback("unknown", kind)
                     raise ImpervaError(kind, self.document["status"])
             time.sleep(0.3)
+        self._captcha_feedback("error" if self.failures else "unknown", "protected_response_missing")
         raise ImpervaError("transport" if self.failures else "missing_action")
 
     def check_response(self, response):
@@ -235,9 +300,13 @@ class ImpervaBrowser:
             obj = None
         if response.get("status") != 200 or not isinstance(obj, dict):
             self.last_html = response.get("body") if obj is None else self.last_html
-            raise ImpervaError(classify(response.get("status", 0), response.get("body", "")), response.get("status", 0))
-        if not self.cookie_verified or self.cookie_values() != {self.token}:
-            raise ImpervaError("cookie_missing")
+            kind = classify(response.get("status", 0), response.get("body", ""))
+            if kind == "hcaptcha":
+                self._solve_hcaptcha({"text": response.get("body", ""), "url": response.get("finalUrl"), "status": response.get("status", 0)})
+                return self.wait_action("FlexPricerAvailabilityDispatcherPui.action")
+            raise ImpervaError(kind, response.get("status", 0))
+        self._verify_cookie()
+        self._captcha_feedback("accepted", "protected_dispatcher_json")
         return obj
 
     def evidence(self, error):
@@ -250,7 +319,8 @@ class ImpervaBrowser:
                    "sensor_status": self.sensor_status, "sensor_received_at": self.sensor_received_at,
                    "sensor_statuses": self.sensor_statuses, "renewInSec": self.renew_seconds,
                    "cookie_present": bool(self.cookie_values()), "cookie_acquisition_verified": self.cookie_verified,
-                   "protected_response_accepted": self.protected_accepted, "network_errors": self.failures}
+                   "protected_response_accepted": self.protected_accepted, "network_errors": self.failures,
+                   "nonecap_error": self.solver_error}
         for ext, content in (("json", json.dumps(summary, indent=2).encode()),
                              ("html", (self.last_html or "").encode())):
             fd = os.open(str(prefix) + "." + ext, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

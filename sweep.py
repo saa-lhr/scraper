@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
 from imperva import ImpervaError
+from route_validation import RouteMismatch, validate_flights, validate_response_context, save_evidence
 
 
 def requested_dates(today, days):
@@ -35,9 +36,19 @@ def search_date(s, browser, origin, destination, date):
 
 def _search_date_once(s, browser, origin, destination, date):
     trip = browser.trip_flow(origin, destination, date)
+    try:
+        validate_response_context(trip, origin, destination, date, "trip_flow_context")
+    except RouteMismatch as error:
+        _log_route_mismatch(s, error, trip_response=trip)
+        raise
     deeplink = (trip.get("url") or s.AMADEUS_BASE + "Override.action") + "?" + urlencode(trip["params"])
     browser.imperva.navigate(deeplink)
     fpr = browser.imperva.wait_action("FlexPricerAwardAvailability.action", timeout=65)
+    try:
+        validate_response_context(fpr, origin, destination, date, "calendar_fpr_context")
+    except RouteMismatch as error:
+        _log_route_mismatch(s, error, fpr=fpr)
+        raise
     codes = s.fpr_error_codes(fpr)
     if codes:
         if set(codes) == {"66002"}:
@@ -54,17 +65,35 @@ def _search_date_once(s, browser, origin, destination, date):
         out = s.amadeus_post(browser.cdp, "FlexPricerAvailabilityDispatcherPui.action", params,
                              jsessionid=fpr.get("sessionId"))
         availability = browser.imperva.check_response(out)
+    try:
+        validate_response_context(availability, origin, destination, date, "inventory_context")
+    except RouteMismatch as error:
+        _log_route_mismatch(s, error, fpr=fpr, availability=availability)
+        raise
     flights, error = s.parse_availability(availability)
     if error:
         raise RuntimeError("Availability could not be verified: " + error)
-    if any(f["departureTime"][:10] != date.isoformat() for f in flights):
-        raise RuntimeError("Response date does not match requested date")
+    try:
+        validate_flights(origin, destination, date, flights)
+    except RouteMismatch as error:
+        _log_route_mismatch(s, error, fpr=fpr, availability=availability, parsed_flights=flights)
+        raise
     return flights, cells, "Validated SAA availability response"
+
+
+def _log_route_mismatch(s, error, **responses):
+    import os
+    try:
+        path = save_evidence(os.path.join(s.HOME, "route-evidence"), error, **responses)
+    except OSError:
+        path = "capture_unavailable"
+    s.log(f"{error}; evidence={path}")
 
 
 def flight_rows(origin, destination, flights):
     rows = []
     for fl in flights:
+        validate_flights(origin, destination, fl["departureTime"][:10], [fl], "storage")
         segs = fl["segments"]
         rows.append((origin, destination, fl["departureTime"][:10], fl["cabin"], fl["rbd"],
                      fl["miles"], fl["taxes"], fl["currency"], fl["seatsLeft"],

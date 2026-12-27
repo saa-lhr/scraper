@@ -1,0 +1,5 @@
+{
+  "api_key": "SET_YOUR_NONECAP_KEY_HERE",
+  "max_solves_per_run": 50,
+  "timeout_seconds": 150
+}

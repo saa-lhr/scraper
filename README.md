@@ -1,11 +1,13 @@
 # SAA Voyager award history
 
 Personal Chrome/CDP scraper derived from `taekusawardsearch/scrapers/saa/voyager.py`.
-No Hyper, CapSolver, paid CAPTCHA service, Playwright or Selenium.
+No Hyper, CapSolver, Playwright or Selenium. Optional paid NoneCap handles
+hCAPTCHA only; Turnstile and reese84 still execute in Chrome.
 
 ## What it does
 
-Default routes: LHR–BOS/JFK/IAD and their reverses; economy and business.
+Default routes: LHR–BOS/JFK/IAD and their reverses, plus **JFK–CAI and CAI–JFK**;
+economy and business (eight directions).
 Dates are **UTC today through today + 365 days, inclusive**: 366 dates per route.
 There is no 358-day cutoff and no weekly-anchor shortcut. Each date gets its own
 search. An airline rejection beyond its booking window is recorded as such;
@@ -44,8 +46,26 @@ requesting a date does not guarantee the airline offers inventory that far out.
   have distinct classifications. A normal page's Imperva sensor SCRIPT is not
   treated as a block. JSON/HTML/screenshots are stored privately (0700 directory,
   0600 files) in `imperva-evidence/`; logs do not print cookie/bearer values.
-  hCAPTCHA escalation is recorded, not claimed solved. Blocked/missing/malformed
-  responses remain errors, never zero seats.
+  Blocked/missing/malformed responses remain errors, never zero seats.
+* **hCAPTCHA / NoneCap:** reads each fresh widget's sitekey and rqdata, sends
+  the same public authenticated proxy and current browser UA to NoneCap's v1
+  solve API, polls within a deadline, then submits the single-use token through
+  Chrome using the returned UA. It posts to the page's verification endpoint,
+  then either resubmits its original opaque form or performs its iframe-parent
+  reload flow. Unknown markup is rejected before purchasing a solve. HTTP200 at verification alone is not
+  success: accepted feedback requires the protected Amadeus JSON response.
+  Provider failures/backoff, empty balance, and solve-budget exhaustion remain
+  errors. Three consecutive target rejections disable further paid attempts
+  for the process. No proxyless fallback, cross-session token reuse or secrets
+  in logs. `nonecap-events.jsonl` is a private append-only outcome audit.
+* **Route validation:** checks echoed airport pairs when present and checks
+  every parsed itinerary's first/last airport, departure date and segment
+  continuity before saving. A database-insertion guard catches bypasses too.
+  Mismatches log requested vs returned route/date/stage and a private JSON
+  evidence path under `route-evidence/` (0700/0600). Missing echoed route
+  metadata is not fabricated into proof of a match. Existing wrong-route
+  history is preserved, but `query.py` warns and excludes it by default;
+  use `--include-invalid` for forensic inspection.
 
 A successful refresh does not promise six-month session survival. Server-side
 revocation, refresh rejection or a prolonged outage can require Turnstile + OTP
@@ -62,14 +82,23 @@ chmod 600 config.json
 # Fill in Voyager membership, passwords, IMAP server and proxy credentials.
 ```
 
-Never commit `config.json`, `state.json`, browser profiles, HARs or proxy lists.
+For optional NoneCap, copy `nonecap.example.json` to gitignored `nonecap.json`,
+chmod it to 600, and supply the API key (or set `NONECAP_API_KEY`). The private
+config controls `max_solves_per_run` (default **50**) and `timeout_seconds`
+(default **150**). The budget is shared across browser/proxy rotations within
+one process invocation; restarting/resuming launches a new budget. Failed
+or ambiguous submissions are never blindly recreated; pending tasks are
+cancelled when possible. API keys with billing/auth errors are disabled until
+restart/configuration repair. Provider Retry-After delays are honored.
+
+Never commit `config.json`, `nonecap.json`, `state.json`, browser profiles, HARs or proxy lists.
 CDP is local-only. State files and the wrapper's new runtime files are private.
 
 ```sh
 # Explicit small test; exit 1 / partial by design because other dates are pending:
 ./run.sh --routes LHR-JFK --limit-dates 2
 
-# Full six-route sweep (can take hours):
+# Full eight-direction sweep (can take hours):
 ./run.sh
 
 # Bounded live control / chosen date, not a complete sweep:
@@ -79,7 +108,7 @@ xvfb-run -a python3 smoke.py --fresh-cookie-each-case LHR-JFK:2027-03-17
 ./run.sh --resume-run 19
 
 # Offline regression tests:
-python3 -m unittest -q test_scraper test_imperva test_sweep_recovery
+python3 -m unittest -q test_scraper test_imperva test_sweep_recovery test_nonecap
 ```
 
 Overlapping sweeps are rejected with exit 75. A run with any failed or untested
@@ -139,7 +168,10 @@ python3 query.py --latest 30
 `--summary` uses the latest run, even if it has zero offers; it no longer silently
 falls back to an older run with flights. `--latest` intentionally displays history.
 Old pre-repair runs have no coverage manifest, so their `ok` label is not proof
-of full-year coverage. Old rows are preserved rather than rewritten.
+of full-year coverage. Old rows are preserved rather than rewritten. In particular, rows 27–30 from
+scheduled run 22 contain BKK–NRT segments incorrectly labeled LHR–BOS. They were
+not control-test itineraries. Do not use them as LHR–BOS quotes; the query guard
+now warns and filters them without deleting or overwriting them.
 
 ## Verified live during the December 26 repair
 
@@ -159,3 +191,14 @@ HTTP 200 responses and matching cookies, followed by protected Amadeus JSON:
 JNB–CPT 2027-01-06 returned 4 economy offers; LHR–JFK 2027-02-08 and LHR–BOS
 2027-12-20 returned code 66002. No paid solver was used. These are acquisition
 and search-path checks, not a guarantee against every future block/hCAPTCHA.
+
+### December 27: Cairo + NoneCap + route guards
+
+A bounded staged acceptance check found **9 correctly routed JFK–CAI offers**
+for 2027-01-11 (**6 economy, 3 business**), including complete connecting itineraries.
+CAI–JFK 2027-01-12 triggered a real hCAPTCHA: NoneCap returned a solution, Chrome
+submitted it through the original proxy, the protected Amadeus JSON response
+arrived, and accepted feedback was recorded. That date had no seats. The same
+browser subsequently returned 4 correct JNB–CPT control offers. One solve was
+submitted (live-check cap 2), billed 10 credits according to the provider's later
+receipt. This is one verified acceptance, not a universal solve guarantee.

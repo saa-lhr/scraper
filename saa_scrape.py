@@ -24,6 +24,7 @@ import os
 import random
 import re
 import sqlite3
+import signal
 import sys
 import time
 import uuid
@@ -34,6 +35,8 @@ from urllib.parse import unquote, urlencode
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdp import Chrome
 from imperva import ImpervaBrowser
+from nonecap import NoneCapClient
+from route_validation import validate_stored_row, RouteMismatch, save_evidence
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -60,6 +63,13 @@ EMAIL = CONFIG.get("email", "")
 IMAP_SERVER = CONFIG.get("imap_server", "")
 IMAP_PASSWORD = CONFIG.get("imap_password", "")
 PROXIES = [tuple(p) for p in CONFIG.get("proxies", [])]
+try:
+    with open(os.path.join(HOME, "nonecap.json")) as _f:
+        NONECAP_CONFIG = json.load(_f)
+except FileNotFoundError:
+    NONECAP_CONFIG = {}
+_NONECAP_KEY = os.environ.get("NONECAP_API_KEY") or NONECAP_CONFIG.get("api_key")
+NONECAP_CLIENT = None  # Initialized after log() is defined; shared across proxy rotations.
 CLIENT_ID = "mpchl-client_id"
 CLIENT_TYPE = "mpchl"
 SECRET = "_SAAETEBTLLPTOMT"
@@ -69,14 +79,14 @@ AMADEUS_BASE = "https://book.flysaa.com/plnext/flysaaAwardDX/"
 PAYMENT_PAGE = "https://voyager.flysaa.com/web/voyager/my-voyager/book-a-flight/payment"
 TURNSTILE_SITEKEY = "0x4AAAAAADluV6HmXcTvFrdd"
 
-DEFAULT_ROUTES = ["LHR-BOS", "LHR-JFK", "LHR-IAD", "BOS-LHR", "JFK-LHR", "IAD-LHR"]
+DEFAULT_ROUTES = ["LHR-BOS", "LHR-JFK", "LHR-IAD", "BOS-LHR", "JFK-LHR", "IAD-LHR", "JFK-CAI", "CAI-JFK"]
 HORIZON_DAYS = 365
 REFRESH_AFTER = 10 * 60
 CABINS = ("ECONOMY", "BUSINESS")
 STAR_RBD_TO_CABIN = {"X": "ECONOMY", "I": "BUSINESS", "O": "FIRST"}
 
-# Match the user's macOS Chrome 159 HAR so Imperva's reese84 sensor produces
-# a valid cookie instead of escalating to an hCaptcha challenge.
+# Recorded booking identity from the user's HAR. A valid reese84 cookie does
+# not rule out a separate hCAPTCHA challenge.
 CHROME_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 CHROME_META = {
     "brands": [{"brand": "Google Chrome", "version": "159"},
@@ -89,9 +99,8 @@ CHROME_META = {
     "model": "",
     "mobile": False,
 }
-# During Turnstile, advertise the real Linux/Xvfb browser so the UA and the
-# canvas/WebGL/font/screen fingerprint agree. Switch to the macOS HAR UA only
-# for book.flysaa.com, where Imperva's reese84 expects that exact client hint.
+# Use the Linux browser identity for login, then restore the booking identity
+# (or NoneCap's returned UA) before protected booking traffic.
 LINUX_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 LINUX_META = {
     "brands": CHROME_META["brands"],
@@ -115,6 +124,13 @@ def log(msg):
             f.write(line + "\n")
     except OSError:
         pass
+
+
+if _NONECAP_KEY:
+    NONECAP_CLIENT = NoneCapClient(_NONECAP_KEY,
+        max_solves=int(NONECAP_CONFIG.get("max_solves_per_run", 50)),
+        timeout=float(NONECAP_CONFIG.get("timeout_seconds", 150)), log=log,
+        events_path=os.path.join(HOME, "nonecap-events.jsonl"))
 
 
 def amadeus_strptime(s):
@@ -243,6 +259,16 @@ class DB:
         self.conn.commit()
 
     def add_flights(self, run_id, rows):
+        for row in rows:
+            try:
+                validate_stored_row({"origin": row[0], "destination": row[1], "departure_date": row[2], "details_json": row[-1]})
+            except RouteMismatch as error:
+                try:
+                    path = save_evidence(os.path.join(HOME, "route-evidence"), error, details_json=row[-1])
+                except OSError:
+                    path = "capture_unavailable"
+                log(f"{error}; evidence={path}; refusing database insert")
+                raise
         now = datetime.now(timezone.utc).isoformat()
         before = self.conn.total_changes
         self.conn.executemany(
@@ -336,7 +362,10 @@ class SAABrowser:
         self.cdp.call("Runtime.enable")
         self.set_linux_ua()
         self.state = self._load_state()
-        self.imperva = ImpervaBrowser(self.cdp, log, os.path.join(HOME, "imperva-evidence"))
+        self.imperva = ImpervaBrowser(self.cdp, log, os.path.join(HOME, "imperva-evidence"),
+            solver=NONECAP_CLIENT, proxy=proxy,
+            get_user_agent=lambda: self.cdp.eval("navigator.userAgent"),
+            set_user_agent=self.set_booking_user_agent)
 
     def set_linux_ua(self):
         self.cdp.call("Emulation.setTimezoneOverride", {"timezoneId": BROWSER_TZ})
@@ -345,7 +374,18 @@ class SAABrowser:
             "userAgentMetadata": LINUX_META, "acceptLanguage": "en-US,en;q=0.9",
         })
 
+    def set_booking_user_agent(self, user_agent):
+        if not isinstance(user_agent, str) or not 20 <= len(user_agent) <= 500 or any(ord(c) < 32 for c in user_agent):
+            raise ValueError("Invalid solver user agent")
+        self.booking_user_agent = user_agent
+        self.set_mac_ua()
+
     def set_mac_ua(self):
+        if getattr(self, "booking_user_agent", None):
+            ua = self.booking_user_agent
+            platform = "MacIntel" if "Macintosh" in ua else "Win32" if "Windows" in ua else "Linux x86_64"
+            self.cdp.call("Emulation.setUserAgentOverride", {"userAgent": ua, "platform": platform, "acceptLanguage": "en-US,en;q=0.9"})
+            return
         self.cdp.call("Emulation.setUserAgentOverride", {
             "userAgent": CHROME_UA, "platform": "MacIntel",
             "userAgentMetadata": CHROME_META, "acceptLanguage": "en-US,en;q=0.9",
@@ -372,6 +412,8 @@ class SAABrowser:
         os.replace(tmp, STATE_PATH)
 
     def close(self):
+        if getattr(self, "imperva", None):
+            self.imperva._captcha_feedback("unknown", "browser_closed_before_verdict")
         self.chrome.close()
 
     def myvoyager_api(self, path, method="GET", payload=None, headers=None, referer=None):
@@ -895,7 +937,7 @@ def keep_session_alive():
 
 def main():
     p = argparse.ArgumentParser(description="SAA Voyager award inventory scraper (append-only SQLite history)")
-    p.add_argument("--routes", help="Comma-separated routes, e.g. LHR-JFK,BOS-LHR (default: all 6)")
+    p.add_argument("--routes", help="Comma-separated routes, e.g. LHR-JFK,BOS-LHR (default: all 8)")
     p.add_argument("--days", type=int, default=HORIZON_DAYS, help="Days from today to sweep (default 365)")
     p.add_argument("--limit-dates", type=int, default=0, help="Test first N dates; deliberately marks the run partial")
     p.add_argument("--attempts", type=int, default=2, help="Bounded attempts per date")
@@ -923,4 +965,13 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    def _stop_signal(signum, frame):
+        raise KeyboardInterrupt
+    # Background shells may inherit SIGINT=ignored. Restore a graceful stop so
+    # a controlled restart records the run as interrupted and closes Chrome.
+    signal.signal(signal.SIGINT, _stop_signal)
+    signal.signal(signal.SIGTERM, _stop_signal)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

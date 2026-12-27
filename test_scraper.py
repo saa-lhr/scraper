@@ -1,4 +1,5 @@
 from datetime import date, datetime, timezone
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -233,7 +234,8 @@ class Coverage(unittest.TestCase):
         run1 = db.start_run(["LHR-JFK"], 0)
         run2 = db.start_run(["LHR-JFK"], 0)
         row = ("LHR", "JFK", "2027-01-01", "BUSINESS", "I", 60000, 100.0, "USD", 1,
-               "UA1", "UA", 1, "2027-01-01T10:00", "2027-01-01T15:00", 300, "{}")
+               "UA1", "UA", 1, "2027-01-01T10:00", "2027-01-01T15:00", 300, json.dumps({"departureTime": "2027-01-01T10:00", "segments": [
+                   {"originCode": "LHR", "destinationCode": "JFK", "departureTime": "2027-01-01T10:00"}]}))
         self.assertEqual(db.add_flights(run1, [row]), 1)
         self.assertEqual(db.add_flights(run1, [row]), 0)
         self.assertEqual(db.add_flights(run2, [row]), 1)

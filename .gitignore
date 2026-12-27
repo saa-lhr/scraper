@@ -1,5 +1,9 @@
 # Secrets / local runtime state (never commit)
 config.json
+nonecap.json
+nonecap-events.jsonl
+route-evidence/
+nonecap-stage/
 auth.txt
 state.json
 saa_awards.db

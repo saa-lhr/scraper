@@ -49,6 +49,11 @@ class FakeCDP:
     def navigate(self, url, **kwargs):
         self.calls.append(("navigate", url))
 
+    def eval(self, expression):
+        if expression == "location.href":
+            return BOOTSTRAP_URL
+        raise AssertionError("Unexpected script in network fixture")
+
     def cookies(self, url):
         return self.jar
 
