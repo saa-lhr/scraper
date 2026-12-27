@@ -9,7 +9,7 @@
     "min_dates": 20,
     "short_grants": 2,
     "cooldown_seconds": 1800,
-    "global_short_grants": 6,
+    "global_short_grants": 0,
     "window_seconds": 1800,
     "guard_seconds": 1800
   },

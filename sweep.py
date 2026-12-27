@@ -7,6 +7,8 @@ from pathlib import Path
 
 from imperva import ImpervaError
 from nonecap import NoneCapError
+from auth_state import AuthenticationError
+from solve_budget import SolveBudget
 from proxy_health import HealthPolicy, Settings
 from route_validation import RouteMismatch, validate_flights, validate_response_context, save_evidence
 
@@ -38,7 +40,7 @@ def search_date(s, browser, origin, destination, date):
             if recovery == 0 and error.recoverable:
                 s.log("Renewing reese84 on the same proxy/browser, then minting a fresh tripFlow link")
                 continue
-            raise ImpervaError(error.kind, error.status, artifact) from None
+            raise ImpervaError(error.kind, error.status, artifact, error.retry_after) from None
 
 
 def _search_date_once(s, browser, origin, destination, date):
@@ -167,6 +169,14 @@ def run_sweep(s, args):
     s.log(f"Run #{run_id}: {len(routes)} routes, UTC {today} through {dates[-1]} inclusive; "
           f"{len(dates)} dates/route, testing {len(selected)}; both cabins")
 
+    def wait_idle(seconds, reason):
+        s.log(f"Waiting {seconds:.0f}s for {reason}; same run/date retained, no paid submission")
+        end = time.monotonic() + max(0, seconds)
+        while time.monotonic() < end:
+            if browser is not None and time.time() - browser.state.get("issued_at", 0) >= s.REFRESH_AFTER:
+                browser.ensure_login()
+            time.sleep(min(30, max(0, end - time.monotonic())))
+
     def open_browser(index):
         nonlocal browser
         if browser:
@@ -192,10 +202,32 @@ def run_sweep(s, args):
             health_config["cooldown_seconds"] = args.cooldown
         pm = HealthPolicy(s.PROXIES, Path(s.HOME) / "proxy-health.json", initial=args.proxy,
                           fallback=int(config.get("proxy_index", 0)), settings=Settings.from_config(health_config), log=s.log)
-        pm.start()
+        while True:
+            try:
+                pm.start(); break
+            except NoneCapError as exc:
+                if exc.code != "all_proxies_cooling" or exc.retry_after <= 0:
+                    raise
+                if browser is None:
+                    open_browser(pm.current)  # Member-token maintenance only during the rest.
+                wait_idle(exc.retry_after, "proxy cooldown")
+        budget_config = getattr(s, "NONECAP_CONFIG", {})
+        budget = SolveBudget(Path(s.HOME) / "solve-budget.json", run_id,
+            hourly=int(budget_config.get("max_solves_per_hour", 16)),
+            per_job=int(budget_config.get("max_solves_per_run", 100)),
+            daily=int(budget_config.get("max_solves_per_day", 400)),
+            audit_path=Path(s.HOME) / "nonecap-events.jsonl",
+            runs=db.conn.execute("SELECT id,started_at FROM scrape_runs").fetchall())
+        def authorize_paid(proxy):
+            delay = budget.wait_seconds()
+            if delay > 0:
+                raise NoneCapError("hourly_solve_budget_wait", retry_after=delay)
+            pm.before_submit(proxy)
+            budget.reserve()
         if solver is not None:
-            solver.before_submit = pm.before_submit
-        open_browser(pm.current)
+            solver.before_submit = authorize_paid
+        if browser is None:
+            open_browser(pm.current)
         for route in routes:
             origin, destination = route.split("-")
             for date in selected:
@@ -203,12 +235,34 @@ def run_sweep(s, args):
                     continue
                 flights = cells = None
                 detail = "Not attempted"
-                for attempt in range(args.attempts):
+                attempt = 0
+                while attempt < args.attempts:
                     try:
                         if browser is None:
                             open_browser(pm.current)  # Retry or completed-boundary health switch only.
                         flights, cells, detail = search_date(s, browser, origin, destination, date)
                         break
+                    except AuthenticationError as exc:
+                        stats["anchors_failed"] += 1
+                        db.observe(run_id, origin, destination, date.isoformat(), "error", str(exc))
+                        raise ScanPaused(f"Shared authentication failed; stopping on {route} {date}: {exc}") from None
+                    except ImpervaError as exc:
+                        if exc.kind == "solve_rate_wait":
+                            if browser.imperva.pending_captcha is not None:
+                                raise ScanPaused("Cannot defer an already-submitted CAPTCHA")
+                            db.observe(run_id, origin, destination, date.isoformat(), "pending", "Waiting for hourly solve allowance")
+                            wait_idle(exc.retry_after, f"{budget.hourly}/hour solve allowance; a fresh challenge for this SAME date will be requested")
+                            continue  # Do not consume the date retry budget or rotate to evade its challenge.
+                        detail = str(exc)[:300]
+                        s.log(f"[{route} {date}] unresolved ({attempt + 1}/{args.attempts}): {detail}")
+                        flights = None
+                        if exc.pause_scan:
+                            stats["anchors_failed"] += 1
+                            db.observe(run_id, origin, destination, date.isoformat(), "error", detail)
+                            raise ScanPaused(detail) from None
+                        if browser and not browser.is_alive():
+                            browser.close(); browser = None
+                        attempt += 1
                     except Exception as exc:
                         # Do not log response bodies, ENC links, tokens or profile data.
                         detail = str(exc)[:300]
@@ -226,6 +280,7 @@ def run_sweep(s, args):
                             s.log("Retrying in place: retaining Chrome, proxy, booking UA and cookies")
                         # Reopening remains inside the NEXT guarded attempt.
                         # Transport/tripFlow failures never discard a healthy session.
+                        attempt += 1
                 if flights is None:
                     status = "partial"
                     stats["anchors_failed"] += 1
@@ -241,13 +296,22 @@ def run_sweep(s, args):
                     s.log(f"[{route} {date}] verified: {len(flights)} offers; {detail}")
                     if pm.rest_pending and browser.imperva.pending_captcha is not None:
                         raise ScanPaused("Unresolved CAPTCHA; refusing a proxy switch")
-                    next_index = pm.complete()
+                    try:
+                        next_index = pm.complete()
+                    except NoneCapError as exc:
+                        if exc.code != "all_proxies_cooling" or exc.retry_after <= 0:
+                            raise
+                        wait_idle(exc.retry_after, "proxy cooldown")
+                        next_index = pm.start()
                     if next_index is not None:
                         s.log(f"Switching to proxy index {next_index} at a completed-search boundary; retaining per-proxy checkpoints")
                         browser.close()
                         browser = None
                 if args.pace:
                     time.sleep(args.pace)
+    except AuthenticationError as exc:
+        status = "blocked"
+        s.log(f"Scan paused for shared authentication: {exc}; remaining dates stay pending")
     except NoneCapError as exc:
         status = "blocked"
         s.log(f"Scan paused by persistent clearance/spending policy: {exc}; no additional paid request")

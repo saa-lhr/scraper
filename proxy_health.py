@@ -25,7 +25,7 @@ class Settings:
     min_dates: int = 20
     short_grants: int = 2
     cooldown_seconds: int = 1800
-    global_short_grants: int = 6
+    global_short_grants: int = 0  # Owner allowance is enforced by solve_budget, not low-yield stopping.
     window_seconds: int = 1800
     guard_seconds: int = 1800
 
@@ -36,7 +36,7 @@ class Settings:
             raise ValueError('Invalid proxy_health configuration')
         value = cls(**cfg)
         for name, number in vars(value).items():
-            if not isinstance(number, int) or isinstance(number, bool) or number < (0 if name == 'cooldown_seconds' else 1):
+            if not isinstance(number, int) or isinstance(number, bool) or number < (0 if name in ('cooldown_seconds', 'global_short_grants') else 1):
                 raise ValueError('Invalid proxy_health ' + name)
         return value
 
@@ -89,6 +89,9 @@ class HealthPolicy:
         return self.state['proxies'][self.keys[self.current]]['rotate_pending']
 
     def _check_guard(self):
+        if not self.settings.global_short_grants:
+            self.state['guard_until'] = 0
+            return
         if self.state['guard_until'] > self.clock():
             raise NoneCapError('clearance_yield_guard', retry_after=self.state['guard_until'] - self.clock())
         if self.state['guard_until']:
@@ -113,7 +116,8 @@ class HealthPolicy:
         if self.state['proxies'][self.keys[self.current]]['cool_until'] > self.clock():
             ready = self._ready()
             if not ready:
-                raise NoneCapError('all_proxies_cooling')
+                wait = max(0, min(self.state['proxies'][k]['cool_until'] for k in self.keys) - self.clock())
+                raise NoneCapError('all_proxies_cooling', retry_after=wait)
             self.current = ready[0]
         self.state['preferred'] = self.keys[self.current]
         self._save()
@@ -147,7 +151,7 @@ class HealthPolicy:
                 self.log(f'Proxy health: index {self.current} clearance yielded {work} dates; age={age:.0f}s')
             if r['short_streak'] >= self.settings.short_grants:
                 r['rotate_pending'] = True
-        if len(self.state['short_events']) >= self.settings.global_short_grants:
+        if self.settings.global_short_grants and len(self.state['short_events']) >= self.settings.global_short_grants:
             self.state['guard_until'] = now + self.settings.guard_seconds
             self._save()
             self.log('Proxy health: repeated short clearances; spending guard opened BEFORE another paid submission')
@@ -170,7 +174,8 @@ class HealthPolicy:
         self._save()
         self.log(f'Proxy health: index {self.current} resting {self.settings.cooldown_seconds}s AFTER completed search; session checkpoint retained')
         if not ready:
-            raise NoneCapError('all_proxies_cooling')
+            wait = max(0, min(self.state['proxies'][k]['cool_until'] for k in self.keys) - self.clock())
+            raise NoneCapError('all_proxies_cooling', retry_after=wait)
         self.current = ready[0]
         self.state['preferred'] = self.keys[self.current]
         self._save()

@@ -39,7 +39,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class NoneCapClient:
-    def __init__(self, api_key, *, max_solves=50, timeout=150, log=lambda msg: None, events_path=None, transport=None, before_submit=None):
+    def __init__(self, api_key, *, max_solves=100, timeout=150, log=lambda msg: None, events_path=None, transport=None, before_submit=None):
         self.api_key, self.max_solves, self.timeout = api_key, max_solves, timeout
         self.log, self.events_path = log, events_path
         self.transport = transport or self._http

@@ -226,13 +226,15 @@ class CDP:
                 self.call("Target.detachFromTarget", {"sessionId": sid})
         return False
 
-    def js_fetch(self, url, method="GET", headers=None, body=None, timeout=120, raw=False, context_id=None, session_id=None):
+    def js_fetch(self, url, method="GET", headers=None, body=None, timeout=120, raw=False, context_id=None, session_id=None, credentials="include"):
         """Perform a fetch() from the current page origin, returning
         {status, headers, body} (body parsed as JSON when possible unless raw=True)."""
+        if credentials not in ("include", "omit", "same-origin"):
+            raise ValueError("Invalid fetch credentials policy")
         js = r"""
         (async () => {
           const url = %s;
-          const opts = {method: %s, credentials: 'include', redirect: 'follow'};
+          const opts = {method: %s, credentials: %s, redirect: 'follow'};
           const hdrs = %s;
           if (hdrs) opts.headers = hdrs;
           if (%s !== null) opts.body = %s;
@@ -246,7 +248,7 @@ class CDP:
             return {status: 0, headers: {}, body: String(e), finalUrl: ''};
           }
         })()
-        """ % (json.dumps(url), json.dumps(method), json.dumps(headers or None),
+        """ % (json.dumps(url), json.dumps(method), json.dumps(credentials), json.dumps(headers or None),
                json.dumps(body), json.dumps(body))
         out = self.eval(js, timeout=timeout, context_id=context_id, session_id=session_id)
         if not isinstance(out, dict):

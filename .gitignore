@@ -4,6 +4,9 @@ nonecap.json
 nonecap-events.jsonl
 proxy-health.json
 proxy-health.json.tmp
+solve-budget.json
+solve-budget.json.tmp
+auth-evidence/
 route-evidence/
 nonecap-stage/
 auth.txt

@@ -38,7 +38,7 @@ class Health(unittest.TestCase):
 
     def test_defaults_separate_five_date_grants_from_healthy_intervals(self):
         self.assertEqual((self.p.settings.min_dates, self.p.settings.short_grants,
-                          self.p.settings.cooldown_seconds, self.p.settings.global_short_grants), (20, 2, 1800, 6))
+                          self.p.settings.cooldown_seconds, self.p.settings.global_short_grants), (20, 2, 1800, 0))
 
     def test_never_switches_on_paid_submission_or_unresolved_challenge(self):
         self.poor_twice()
@@ -86,7 +86,7 @@ class Health(unittest.TestCase):
         self.p.settings.global_short_grants = 1
         self.paid(); self.dates(5)
         with self.assertRaises(NoneCapError):self.paid()
-        restarted = HealthPolicy(PROXIES, self.path, clock=lambda: self.now)
+        restarted = HealthPolicy(PROXIES, self.path, settings=Settings(global_short_grants=1), clock=lambda: self.now)
         with self.assertRaisesRegex(NoneCapError, 'clearance_yield_guard'):restarted.start()
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
@@ -139,6 +139,12 @@ class Health(unittest.TestCase):
         with self.assertRaisesRegex(NoneCapError,'local_solve_budget_exhausted'):
             client.solve(sitekey='11111111-1111-1111-1111-111111111111',url=BOOTSTRAP_URL,proxy=PROXIES[0],user_agent=UA)
         hook.assert_not_called();transport.assert_not_called()
+
+    def test_owner_allowance_disables_legacy_short_grant_stop(self):
+        self.p.state['guard_until']=self.now+1800;self.p._save()
+        reloaded=HealthPolicy(PROXIES,self.path,clock=lambda:self.now)
+        reloaded.start();reloaded.before_submit(PROXIES[reloaded.current])
+        self.assertEqual(reloaded.state['guard_until'],0)
 
     def test_invalid_policy_configuration_rejected(self):
         for cfg in ({'min_dates':0},{'global_short_grants':False},{'unknown':1}):

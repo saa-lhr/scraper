@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdp import Chrome
 from imperva import ImpervaBrowser
 import session_state
+from auth_state import AuthenticationError
 from nonecap import NoneCapClient
 from route_validation import validate_stored_row, RouteMismatch, save_evidence
 
@@ -129,7 +130,7 @@ def log(msg):
 
 if _NONECAP_KEY:
     NONECAP_CLIENT = NoneCapClient(_NONECAP_KEY,
-        max_solves=int(NONECAP_CONFIG.get("max_solves_per_run", 50)),
+        max_solves=int(NONECAP_CONFIG.get("max_solves_per_run", 100)),
         timeout=float(NONECAP_CONFIG.get("timeout_seconds", 150)), log=log,
         events_path=os.path.join(HOME, "nonecap-events.jsonl"))
 
@@ -440,8 +441,12 @@ class SAABrowser:
             h.update(headers)
         if payload is not None:
             h["content-type"] = "application/json"
+        # These APIs authenticate with explicit bearer/app/Turnstile headers,
+        # not booking cookies. Broad .flysaa.com Imperva cookies plus TWO JWT
+        # refresh headers can exceed the member gateway's header limit.
+        # Omission is per-request: the booking cookie jar is never cleared.
         out = self.cdp.js_fetch(MYVOYAGER_API + path, method=method, headers=h,
-                                body=json.dumps(payload) if payload is not None else None)
+                                body=json.dumps(payload) if payload is not None else None, credentials="omit")
         return out
 
     def _wait_turnstile(self, timeout=180):
@@ -482,7 +487,7 @@ class SAABrowser:
               widget: !!document.querySelector('input[name="cf-turnstile-response"]'),
               iframes: document.querySelectorAll('iframe').length
             }))()""")
-            raise RuntimeError(f"Cloudflare Turnstile token was not obtained ({diag})")
+            raise AuthenticationError(f"Cloudflare Turnstile token was not obtained ({diag})")
         login = self.myvoyager_api(
             "authservice/users/v2/login", "POST",
             {"object": {"membershipNumber": MEMBER_ID, "customerPassword": SAA_PASSWORD,
@@ -492,7 +497,7 @@ class SAABrowser:
         temp_token = login["headers"].get("ps-temp_token")
         cust = ((login.get("json") or {}).get("object", {}).get("loginResponse") or {}).get("customerNumber")
         if not (temp_token and cust):
-            raise RuntimeError(f"password login failed (HTTP {login['status']}); no OTP sent")
+            raise AuthenticationError(f"password login failed (HTTP {login['status']}); no OTP sent", login['status'])
         dt_sent = datetime.now(timezone.utc) - timedelta(seconds=2)
         send = self.myvoyager_api(
             "member-service/prdt/member/token/v1/create", "POST",
@@ -501,11 +506,11 @@ class SAABrowser:
             {"authorization": "Bearer " + temp_token},
             MYVOYAGER_BASE + "/member/auth/two-factor-authentication")
         if (send["json"].get("object") or {}).get("tokenGenerationStatus") != "SUCCESS":
-            raise RuntimeError(f"OTP send failed ({send['status']}): {send['body'][:250]}")
+            raise AuthenticationError(f"OTP send failed (HTTP {send['status']}); response kept private")
         time.sleep(5)
         code = fetch_otp(dt_sent)
         if not code:
-            raise RuntimeError("OTP email not found in mailbox")
+            raise AuthenticationError("OTP email not found in mailbox")
         gen = self.myvoyager_api(
             "authservice/v1/generate-token", "POST",
             {"object": {"companyCode": "SA", "programCode": "VOYAG", "customerNumber": cust,
@@ -514,7 +519,7 @@ class SAABrowser:
              "clientid": CLIENT_ID, "secret": SECRET},
             MYVOYAGER_BASE + "/member/auth/two-factor-authentication")
         if not gen["json"].get("success"):
-            raise RuntimeError(f"OTP rejected (HTTP {gen['status']})")
+            raise AuthenticationError(f"OTP rejected (HTTP {gen['status']})", gen['status'])
         accesskey = gen["headers"].get("accesskey")
         cid = (gen["json"].get("loginResponse") or {}).get("cid")
         tok_res = self.myvoyager_api("authservice/auth/getToken", "GET",
@@ -522,7 +527,7 @@ class SAABrowser:
                                      referer=MYVOYAGER_BASE + "/member/auth/two-factor-authentication")
         ps_token = tok_res["headers"].get("ps-token")
         if not (tok_res["json"].get("success") and ps_token and tok_res["headers"].get("ps-refreshtoken")):
-            raise RuntimeError(f"getToken failed (HTTP {tok_res['status']})")
+            raise AuthenticationError(f"getToken failed (HTTP {tok_res['status']})", tok_res['status'])
         self.state["ps_token"] = ps_token
         self.state["refresh_token"] = tok_res["headers"].get("ps-refreshtoken")
         self.state["issued_at"] = time.time()
@@ -545,12 +550,28 @@ class SAABrowser:
         if not (profile["status"] == 200 and summary["status"] == 200
                 and profile["json"].get("object", {}).get("memberAccount", {}).get("memberProfile", {}).get("individualInfo")
                 and summary["json"].get("object")):
-            raise RuntimeError(f"Authenticated member profile/summary not verified (HTTP {profile['status']}/{summary['status']})")
+            raise AuthenticationError(f"Authenticated member profile/summary not verified (HTTP {profile['status']}/{summary['status']})",
+                                      401 if 401 in (profile['status'], summary['status']) else None)
         self.state["profile"] = profile["json"]
         self.state["summary"] = summary["json"]
         self._save_state()
 
     def ensure_login(self, force_refresh=False, allow_full_login=True):
+        try:
+            return self._ensure_login(force_refresh=force_refresh, allow_full_login=allow_full_login)
+        except AuthenticationError:
+            raise
+        except Exception:
+            # Transport/page/login failures are SESSION failures, not hundreds
+            # of independent date failures. Do not echo tokens or raw replies.
+            raise AuthenticationError("Authentication context/login unresolved; scan must pause") from None
+        finally:
+            try:
+                self.set_mac_ua()
+            except Exception:
+                pass  # Do not mask the original failure if CDP itself died.
+
+    def _ensure_login(self, force_refresh=False, allow_full_login=True):
         """Chain rotated pairs without an artificial chain limit.
 
         A challenge/transport error is not an authentication rejection. Persist
@@ -579,27 +600,30 @@ class SAABrowser:
                     self.state.pop("ps_token", None)
                     self.state.pop("refresh_token", None)
                     self._save_state()
-                    raise RuntimeError("Refresh returned an incomplete rotated pair; refusing to reuse the old pair")
-                elif ref["status"] == 401 or answer.get("success") is False:
+                    raise AuthenticationError("Refresh returned an incomplete rotated pair; refusing to reuse the old pair")
+                elif ref["status"] == 401 or (ref["status"] == 200 and answer.get("success") is False):
                     self.state.pop("ps_token", None)
                     self.state.pop("refresh_token", None)
                     self._save_state()
                     tok = None
                     log(f"SAA rejected refresh (HTTP {ref['status']}); fresh login required")
                 else:
-                    raise RuntimeError(f"Refresh unresolved (HTTP {ref['status']}); not an authentication verdict")
+                    raise AuthenticationError(f"Refresh unresolved (HTTP {ref['status']}); scan paused, not an authentication verdict", ref['status'])
             if tok:
-                self._load_profile(tok)  # Validate the bearer, not just the refresh response.
-                self.set_mac_ua()
+                try:
+                    self._load_profile(tok)  # Validate the bearer, not just the refresh response.
+                except AuthenticationError as error:
+                    if error.status == 401 and not force_refresh:
+                        return self._ensure_login(force_refresh=True, allow_full_login=allow_full_login)
+                    raise
                 if not getattr(self, "_capture_installed", False):
                     self.cdp.install_capture()
                     self._capture_installed = True
                 log("Authenticated profile verified; availability not yet checked")
                 return True
         if not allow_full_login:
-            raise RuntimeError("No renewable session; keeper will not send OTPs")
+            raise AuthenticationError("No renewable session; keeper will not send OTPs")
         ok = self.full_login()
-        self.set_mac_ua()
         if not getattr(self, "_capture_installed", False):
             self.cdp.install_capture()
             self._capture_installed = True
@@ -675,6 +699,8 @@ class SAABrowser:
             self.ensure_login(force_refresh=True)
             return self.trip_flow(origin, destination, dep_date, retry=False)
         if not tr.get("params"):
+            if out["status"] == 401:
+                raise AuthenticationError("tripFlow failed (HTTP 401) after bounded session recovery", 401)
             raise RuntimeError(f"tripFlow failed (HTTP {out['status']}); no usable deeplink")
         return tr
 

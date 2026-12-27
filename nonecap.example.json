@@ -1,5 +1,7 @@
 {
   "api_key": "SET_YOUR_NONECAP_KEY_HERE",
-  "max_solves_per_run": 50,
+  "max_solves_per_run": 100,
+  "max_solves_per_hour": 16,
+  "max_solves_per_day": 400,
   "timeout_seconds": 150
 }

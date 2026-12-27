@@ -7,6 +7,7 @@ import json
 import os
 import saa_scrape as s
 from sweep import search_date, flight_rows
+from solve_budget import SolveBudget
 
 
 def main():
@@ -28,7 +29,16 @@ def main():
         browser = None
         failed = 0
         inserted = 0
+        previous_guard = s.NONECAP_CLIENT.before_submit if s.NONECAP_CLIENT is not None else None
         try:
+            budget = SolveBudget(os.path.join(s.HOME, 'solve-budget.json'), run_id,
+                hourly=int(s.NONECAP_CONFIG.get('max_solves_per_hour',16)),
+                per_job=int(s.NONECAP_CONFIG.get('max_solves_per_run',100)),
+                daily=int(s.NONECAP_CONFIG.get('max_solves_per_day',400)),
+                audit_path=os.path.join(s.HOME,'nonecap-events.jsonl'),
+                runs=db.conn.execute('SELECT id,started_at FROM scrape_runs').fetchall())
+            if s.NONECAP_CLIENT is not None:
+                s.NONECAP_CLIENT.before_submit = lambda proxy: budget.reserve()
             for o, d, dt in cases:
                 db.observe(run_id, o, d, dt.isoformat(), "pending", "Explicit smoke test, not a full sweep")
             browser = s.SAABrowser(proxy=s.PROXIES[args.proxy])
@@ -53,6 +63,8 @@ def main():
         finally:
             if browser:
                 browser.close()
+            if s.NONECAP_CLIENT is not None:
+                s.NONECAP_CLIENT.before_submit = previous_guard
             db.finish_run(run_id, "error" if failed else "partial", flights_inserted=inserted,
                           notes="Explicit smoke test only; not evidence of a complete sweep")
             db.close()

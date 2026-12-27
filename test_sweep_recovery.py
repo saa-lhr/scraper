@@ -159,6 +159,20 @@ class SweepRecovery(unittest.TestCase):
         self.assertEqual([r[2] for r in latest], ['no_seats']*4 + ['error']*2 + ['pending']*2)
         self.assertIsNone(client.before_submit)
 
+    def test_auth_failure_stops_at_one_date_instead_of_walking_manifest(self):
+        from auth_state import AuthenticationError
+        code,run,latest,start,search,_=self.simulate([browser()],[AuthenticationError('Refresh unresolved (HTTP 400)',400)],days=2)
+        self.assertEqual((code,run[:3]),(1,('blocked',0,1)))
+        start.assert_called_once();search.assert_called_once()
+        self.assertEqual([r[2] for r in latest],['error']*2+['pending']*4)
+
+    def test_hour_allowance_wait_resumes_same_date_without_retry_penalty(self):
+        code,run,latest,start,search,_=self.simulate([browser()],[ImpervaError('solve_rate_wait',retry_after=0),NO_SEATS],days=0,attempts=1)
+        self.assertEqual((code,run[:3]),(0,('ok',1,0)))
+        start.assert_called_once();self.assertEqual(search.call_count,2)
+        self.assertEqual(search.call_args_list[0].args[-1],search.call_args_list[1].args[-1])
+        self.assertTrue(all(r[2]=='no_seats' for r in latest))
+
     def test_initial_login_still_fails_fast_without_otp_retry_storm(self):
         code, run, latest, start, search, _ = self.simulate([browser(RuntimeError("password login failed"))], [])
         self.assertEqual((code, run[:3]), (1, ("error", 0, 0)))

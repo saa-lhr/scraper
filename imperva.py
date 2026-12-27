@@ -72,8 +72,9 @@ class ScriptSources(HTMLParser):
 
 
 class ImpervaError(RuntimeError):
-    def __init__(self, kind, status=None, artifact=None):
+    def __init__(self, kind, status=None, artifact=None, retry_after=0):
         self.kind, self.status, self.artifact = kind, status, artifact
+        self.retry_after = retry_after
         message = f"Booking protection unresolved: {kind}"
         if status is not None:
             message += f" (HTTP {status})"
@@ -425,6 +426,8 @@ class ImpervaBrowser:
             self.pending_challenge = digest
             return True
         except NoneCapError as error:
+            if error.code == "hourly_solve_budget_wait":
+                raise ImpervaError("solve_rate_wait", error.status, retry_after=error.retry_after) from None
             if error.code == "unsupported_challenge_markup":
                 if self.widget_since is None:
                     self.widget_since = time.monotonic()

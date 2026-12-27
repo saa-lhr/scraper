@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import saa_scrape as s
 from cdp import CDP
 import sweep
+from auth_state import AuthenticationError
 
 
 def page(business=None, errors=()):
@@ -86,6 +87,32 @@ class Sessions(unittest.TestCase):
             b.ensure_login(allow_full_login=False)
         self.assertNotIn("ps_token", b.state)
         b.full_login.assert_not_called()
+
+    def test_refresh_400_is_typed_keeps_pair_and_restores_booking_ua(self):
+        b=self.browser();b.myvoyager_api.return_value={'status':400,'json':{},'headers':{},'body':'HTML gateway error'}
+        with self.assertRaises(AuthenticationError):b.ensure_login()
+        self.assertEqual(b.state['refresh_token'],'old-refresh')
+        b.full_login.assert_not_called();b.set_mac_ua.assert_called_once()
+
+    def test_profile_401_has_one_bounded_refresh_recovery(self):
+        b=self.browser();b.state['issued_at']=time.time()
+        b._load_profile.side_effect=[AuthenticationError('expired access',401),None]
+        b.ensure_login()
+        b.myvoyager_api.assert_called_once();self.assertEqual(b._load_profile.call_count,2)
+        b.full_login.assert_not_called()
+
+    def test_authenticated_member_fetch_omits_ambient_booking_cookies(self):
+        b=self.browser();b.myvoyager_api=s.SAABrowser.myvoyager_api.__get__(b)
+        b.cdp.js_fetch.return_value=response()
+        b.myvoyager_api('authservice/auth/refresh',headers={'authorization':'Bearer dummy'})
+        self.assertEqual(b.cdp.js_fetch.call_args.kwargs['credentials'],'omit')
+        b.cdp.call.assert_not_called()  # No cookie deletion or mutation.
+
+    def test_refresh_401_retires_pair_and_invokes_only_one_login(self):
+        b=self.browser();b.myvoyager_api.return_value=response(status=401,success=False)
+        b.ensure_login()
+        b.full_login.assert_called_once();self.assertNotIn('refresh_token',b.state)
+        b.set_mac_ua.assert_called_once()
 
     def test_trip_flow_second_401_is_terminal_not_recursion(self):
         b = self.browser()

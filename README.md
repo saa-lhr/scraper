@@ -23,6 +23,12 @@ requesting a date does not guarantee the airline offers inventory that far out.
   refresh token is not reused after successful rotation. There is no artificial
   chain-length cap. Every authentication check also retrieves the member profile
   and account summary. This verifies authentication, **not flight availability**.
+  Token-authenticated member APIs use `credentials: omit`: broad booking-domain
+  cookies combined with two JWT refresh headers can cause a generic gateway400.
+  This never clears the booking cookie jar. A real401 retires the rejected pair
+  and permits one normal Turnstile/OTP login. Ambiguous refresh/profile failures
+  are typed shared-session errors: stop on the current date, not retry the same
+  broken refresh across every future date. Booking UA is restored even on error.
 * **Between runs:** the `saa-session.service` keeper renews at 10 minutes under
   the same process lock as the scraper. It never initiates OTP logins. Without
   the keeper, a four-times-daily cron job cannot maintain a short-lived session
@@ -52,7 +58,8 @@ requesting a date does not guarantee the airline offers inventory that far out.
   switching happens only AFTER the current challenge is solved and its date
   validated/stored. The next ready healthier/unused proxy restores its own
   checkpoint. An unresolved CAPTCHA never triggers rotation. If no proxy is
-  ready, the run pauses instead of looping around the pool.
+  ready, the run waits for the earliest cooldown while maintaining member tokens,
+  rather than cycling around the pool or abandoning the unfinished run.
   Login temporarily uses its Linux UA, then restores the saved booking/solver UA.
 * **Diagnostics:** hCAPTCHA markup, an explicit Imperva iframe/incident page,
   reese84 challenge HTML, HTTP 403/429, network failures and missing actions
@@ -77,11 +84,17 @@ requesting a date does not guarantee the airline offers inventory that far out.
   wrapper pause the scan (`blocked`) instead of skipping dates or changing exits.
   Provider failures/backoff, empty balance, and solve-budget exhaustion remain
   errors. Three consecutive target rejections disable further paid attempts
-  for the process. A separate persistent yield guard pauses BEFORE another paid
-  request after **six consecutive short-clearance samples within 30 minutes**.
-  Its 30-minute pause, per-proxy cooldowns, counters and preferred exit survive
-  cron/restarts in private `proxy-health.json`. Idle gaps over 30 minutes are not
-  labeled poor reputation. Only validated route/date completions count as work.
+  for the process. Owner allowance is **16 submissions per rolling hour,
+  100 per logical job (including resumes), and400 per UTC day**. Private0600
+  `solve-budget.json` reserves before HTTP and survives process/cron restarts;
+  first migration conservatively deduplicates the existing outcome audit.
+  At the hour limit, wait on the SAME run/date and proxy, maintaining authentication;
+  after waiting, request a fresh same-date challenge rather than buy an expired token.
+  Job/day exhaustion pauses. The former six-short-grant hard stop is disabled by
+  default (`global_short_grants: 0`); low yield still informs proxy cooldowns.
+  Per-proxy cooldowns, counters and preferred exit persist in `proxy-health.json`.
+  Idle gaps over30min are not labeled poor reputation. Only validated date
+  completions count as work. No paid plan is purchased or activated by this code.
   No proxyless fallback, cross-session token reuse or secrets
   in logs. `nonecap-events.jsonl` is a private append-only outcome audit.
 * **Route validation:** checks echoed airport pairs when present and checks
@@ -110,10 +123,10 @@ chmod 600 config.json
 
 For optional NoneCap, copy `nonecap.example.json` to gitignored `nonecap.json`,
 chmod it to 600, and supply the API key (or set `NONECAP_API_KEY`). The private
-config controls `max_solves_per_run` (default **50**) and `timeout_seconds`
-(default **150**). The budget is shared across browser/proxy rotations within
-one process invocation; restarting/resuming launches a new process budget.
-The persistent yield guard/cooldowns do NOT reset with that new budget. Failed
+config controls `max_solves_per_run` (**100**, persistent logical-job limit),
+`max_solves_per_hour` (**16**), `max_solves_per_day` (**400**, UTC), and
+`timeout_seconds` (**150**). Resume/restart does NOT reset the job/hour/day
+allowance. The client also has a100-attempt process ceiling. Failed
 or ambiguous submissions are never blindly recreated; pending tasks are
 cancelled when possible. API keys with billing/auth errors are disabled until
 restart/configuration repair. Provider Retry-After delays are honored.
@@ -135,11 +148,12 @@ xvfb-run -a python3 smoke.py --fresh-cookie-each-case LHR-JFK:2027-03-17
 ./run.sh --resume-run 19
 
 # Offline regression tests:
-python3 -m unittest -q test_scraper test_imperva test_sweep_recovery test_nonecap test_frames test_proxy_health
+python3 -m unittest -q test_scraper test_imperva test_sweep_recovery test_nonecap test_frames test_proxy_health test_solve_budget
 ```
 
 Overlapping sweeps are rejected with exit 75. A run with any failed or untested
-date is `partial` (nonzero exit), never `ok`. Fatal startup/login is `error`.
+date is `partial` (nonzero exit), never `ok`. Shared authentication failures
+pause as `blocked`; other fatal startup failures are `error`.
 Retries are bounded (`--attempts`, default 2), with one same-session free
 renewal per attempt for actual reese84/cookie failures. Healthy Chrome survives
 ordinary date errors. A broken Chrome is reopened inside the next guarded
@@ -162,14 +176,14 @@ remains ignored. Private `config.json` can override the conservative defaults:
   "min_dates": 20,
   "short_grants": 2,
   "cooldown_seconds": 1800,
-  "global_short_grants": 6,
+  "global_short_grants": 0,
   "window_seconds": 1800,
   "guard_seconds": 1800
 }
 ```
 
-Do not delete `proxy-health.json` to get around an active guard. Corrupt or
-unwritable state fails closed before paid submissions. Existing cookie/UA
+Do not delete `solve-budget.json` or `proxy-health.json` to reset allowance.
+Corrupt or unwritable state fails closed before paid submissions. Existing cookie/UA
 checkpoints remain private in their respective profiles.
 
 ### Scheduling on the VPS
