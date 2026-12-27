@@ -213,10 +213,11 @@ class Routes(unittest.TestCase):
     def flight(self, origin="BKK", destination="NRT", day="2027-01-11"):
         return {"departureTime": day + "T23:55", "segments": [{"originCode": origin, "destinationCode": destination, "departureTime": day + "T23:55"}]}
 
-    def test_requested_routes_include_both_cairo_directions(self):
-        self.assertIn("JFK-CAI", s.DEFAULT_ROUTES)
-        self.assertIn("CAI-JFK", s.DEFAULT_ROUTES)
-        self.assertEqual(len(s.DEFAULT_ROUTES), 8)
+    def test_default_routes_replace_cairo_with_frankfurt_preserving_order(self):
+        self.assertEqual(s.DEFAULT_ROUTES, ["LHR-BOS", "LHR-JFK", "LHR-IAD", "BOS-LHR",
+                                           "JFK-LHR", "IAD-LHR", "JFK-FRA", "FRA-JFK"])
+        self.assertNotIn("JFK-CAI", s.DEFAULT_ROUTES)
+        self.assertNotIn("CAI-JFK", s.DEFAULT_ROUTES)
 
     def test_tg_bkk_nrt_is_not_lhr_bos(self):
         with self.assertRaises(RouteMismatch) as error:

@@ -6,7 +6,7 @@ hCAPTCHA only; Turnstile and reese84 still execute in Chrome.
 
 ## What it does
 
-Default routes: LHR–BOS/JFK/IAD and their reverses, plus **JFK–CAI and CAI–JFK**;
+Default routes: LHR–BOS/JFK/IAD and their reverses, plus **JFK–FRA and FRA–JFK**;
 economy and business (eight directions).
 Dates are **UTC today through today + 365 days, inclusive**: 366 dates per route.
 There is no 358-day cutoff and no weekly-anchor shortcut. Each date gets its own
@@ -253,6 +253,9 @@ JNB–CPT 2027-01-06 returned 4 economy offers; LHR–JFK 2027-02-08 and LHR–B
 and search-path checks, not a guarantee against every future block/hCAPTCHA.
 
 ### December 27: Cairo + NoneCap + route guards
+
+Historical acceptance below used Cairo. Defaults now use JFK–FRA/FRA–JFK;
+existing Cairo observations and saved run manifests remain unchanged.
 
 A bounded staged acceptance check found **9 correctly routed JFK–CAI offers**
 for 2027-01-11 (**6 economy, 3 business**), including complete connecting itineraries.

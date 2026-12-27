@@ -81,7 +81,7 @@ AMADEUS_BASE = "https://book.flysaa.com/plnext/flysaaAwardDX/"
 PAYMENT_PAGE = "https://voyager.flysaa.com/web/voyager/my-voyager/book-a-flight/payment"
 TURNSTILE_SITEKEY = "0x4AAAAAADluV6HmXcTvFrdd"
 
-DEFAULT_ROUTES = ["LHR-BOS", "LHR-JFK", "LHR-IAD", "BOS-LHR", "JFK-LHR", "IAD-LHR", "JFK-CAI", "CAI-JFK"]
+DEFAULT_ROUTES = ["LHR-BOS", "LHR-JFK", "LHR-IAD", "BOS-LHR", "JFK-LHR", "IAD-LHR", "JFK-FRA", "FRA-JFK"]
 HORIZON_DAYS = 365
 REFRESH_AFTER = 10 * 60
 CABINS = ("ECONOMY", "BUSINESS")
