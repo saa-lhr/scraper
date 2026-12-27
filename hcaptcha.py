@@ -5,6 +5,7 @@ import re
 from urllib.parse import urljoin, urlsplit, urlencode, urlunsplit
 
 from nonecap import NoneCapError
+from book_requests import native_post, replay
 
 ORIGIN = "https://book.flysaa.com"
 ALLOWED_ACTIONS = {"Override.action", "FlexPricerAwardAvailability.action", "FlexPricerAvailabilityDispatcherPui.action"}
@@ -20,6 +21,9 @@ class Challenge:
     rqdata: str | None = field(default=None, repr=False)
     token_field: str = "g-recaptcha-response"
     resubmit_method: str = "POST"
+    context_id: int | None = field(default=None, repr=False)
+    session_id: str | None = field(default=None, repr=False)
+    parent_request: dict | None = field(default=None, repr=False)
 
 
 class Markup(HTMLParser):
@@ -74,7 +78,8 @@ def parse_challenge(html, response_url, parent_url=None):
     if urlsplit(verify_url).path != "/_Incapsula_Resource":
         raise NoneCapError("unsafe_verification_endpoint")
     form_url = target_url(response_url, (parent_url or response_url) if method == "RELOAD" else (parser.action or response_url))
-    if urlsplit(form_url).path.split(";")[0].rsplit("/", 1)[-1] not in ALLOWED_ACTIONS:
+    path = urlsplit(form_url).path.split(";")[0]
+    if path.rsplit("/", 1)[-1] not in ALLOWED_ACTIONS and not (method == "POST" and path == "/_Incapsula_Resource"):
         raise NoneCapError("unsafe_resubmit_action")
     # The solver needs the target hostname/path, not encrypted profile/ENC or
     # session query parameters. Session-bound verification remains in Chrome.
@@ -100,9 +105,16 @@ class HcaptchaFlow:
         try:
             if result.user_agent:
                 self.set_user_agent(result.user_agent)
+            frame_kwargs = {}
+            if challenge.context_id is not None:
+                frame_kwargs["context_id"] = challenge.context_id
+            if challenge.session_id:
+                frame_kwargs["session_id"] = challenge.session_id
+                if result.user_agent:
+                    self.cdp.call("Emulation.setUserAgentOverride", {"userAgent": result.user_agent}, session_id=challenge.session_id)
             response = self.cdp.js_fetch(challenge.verify_url, method="POST",
                 headers={"content-type": "application/x-www-form-urlencoded"},
-                body=urlencode({challenge.token_field: result.token}), timeout=30, raw=True)
+                body=urlencode({challenge.token_field: result.token}), timeout=30, raw=True, **frame_kwargs)
             status = response.get("status", 0)
             if status != 200:
                 outcome = "rejected" if 400 <= status < 500 and status != 429 else "error"
@@ -111,22 +123,21 @@ class HcaptchaFlow:
                 raise NoneCapError("target_verification_failed", status)
             # Like the page's own callback: resubmit the ORIGINAL opaque form
             # through Chrome, not a new session and not an invented itinerary.
-            import json
             self.before_resubmit()
             if challenge.resubmit_method == "RELOAD":
-                self.cdp.call("Page.reload", {"ignoreCache": True}, timeout=30)
+                if challenge.parent_request and challenge.parent_request.get("method") == "POST":
+                    replay(self.cdp, challenge.parent_request)
+                else:
+                    self.cdp.call("Page.reload", {"ignoreCache": True}, timeout=30)
                 self.log(f"NoneCap: solve {result.id} submitted through Chrome; parent reloaded, awaiting protected response")
                 return result
-            self.cdp.eval("""(() => {
-              const f = document.createElement('form'); f.method = 'POST'; f.action = %s;
-              for (const [name,value] of Object.entries(%s)) {
-                const e = document.createElement('input'); e.type='hidden'; e.name=name; e.value=value; f.appendChild(e);
-              }
-              document.documentElement.appendChild(f); f.submit(); return true;
-            })()""" % (json.dumps(challenge.form_url), json.dumps(challenge.fields)))
+            native_post(self.cdp, challenge.form_url, challenge.fields.items(),
+                        resource=True, **frame_kwargs)
             self.log(f"NoneCap: solve {result.id} submitted through Chrome; awaiting protected response")
             return result
-        except BaseException:
+        except BaseException as error:
             if not reported:
                 self.solver.feedback(result.id, "error", "captcha_submission_interrupted")
+            if isinstance(error, Exception) and not isinstance(error, NoneCapError):
+                raise NoneCapError("browser_submission_failed") from None
             raise

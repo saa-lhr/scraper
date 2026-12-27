@@ -34,17 +34,24 @@ requesting a date does not guarantee the airline offers inventory that far out.
   Chrome durable network buffers preserve the sensor response across the site's
   automatic navigation. Merely finding an old cookie is not a successful solve.
   A protected Amadeus HTTP 200/structured-JSON response then verifies acceptance.
-  Renewal uses the server's `renewInSec`, with a small safety margin.
-* **Recovery:** after a recoverable booking failure, obtain a fresh cookie and
-  fresh tripFlow link on the **same browser/proxy**, once, before considering
-  rotation. Separate persistent profiles per proxy avoid carrying cookies across
-  exits. Proactive rotation is disabled by default (`--uses-per-proxy 0`).
-  Login/search retain the Linux-login / recorded-macOS-booking UA settings;
-  these settings are not a universal solve.
+  The server's `renewInSec` is tracked as a renewal hint, not proof a working
+  cookie has expired. Native renewal/recovery does not delete existing cookies.
+* **Recovery:** keep the **same Chrome, proxy, booking UA and cookies** through
+  recoverable network, upstream and tripFlow failures. Only an actually dead or
+  unresponsive Chrome/CDP is reopened, still on the same proxy. Separate private
+  profiles contain a 0600 `imperva-session.json` cookie/UA checkpoint so clean
+  restarts can retain session-only clearance cookies. No P1 token or API key is
+  checkpointed. A fresh protected response must confirm continued acceptance.
+  Automatic/proactive proxy rotation is disabled (the old option is accepted
+  with a warning). `--proxy` or private config `proxy_index` pins the exit.
+  Login temporarily uses its Linux UA, then restores the saved booking/solver UA.
 * **Diagnostics:** hCAPTCHA markup, an explicit Imperva iframe/incident page,
   reese84 challenge HTML, HTTP 403/429, network failures and missing actions
   have distinct classifications. A normal page's Imperva sensor SCRIPT is not
-  treated as a block. JSON/HTML/screenshots are stored privately (0700 directory,
+  treated as a block. Incident wrappers wait for bounded child-frame inspection,
+  including same-site nested/OOPIF DOM fallback; parent and child documents are
+  tracked independently in response-arrival order. A wrapper alone never buys
+  a solve or proves an IP ban. JSON/HTML/frame bodies/screenshots are private (0700 directory,
   0600 files) in `imperva-evidence/`; logs do not print cookie/bearer values.
   Blocked/missing/malformed responses remain errors, never zero seats.
 * **hCAPTCHA / NoneCap:** reads each fresh widget's sitekey and rqdata, sends
@@ -52,8 +59,13 @@ requesting a date does not guarantee the airline offers inventory that far out.
   solve API, polls within a deadline, then submits the single-use token through
   Chrome using the returned UA. It posts to the page's verification endpoint,
   then either resubmits its original opaque form or performs its iframe-parent
-  reload flow. Unknown markup is rejected before purchasing a solve. HTTP200 at verification alone is not
-  success: accepted feedback requires the protected Amadeus JSON response.
+  reload flow in the correct frame context. A POST parent is reposted with its
+  original search body, avoiding a browser resubmission prompt. Unknown/incomplete
+  markup never purchases a speculative solve. An unchanged widget after submission
+  is not proof of rejection and never purchases a duplicate token. HTTP200 at
+  verification alone is not success: accepted feedback requires protected Amadeus
+  JSON. Unresolved CAPTCHA, provider budget/auth/balance failures or an unresolved
+  wrapper pause the scan (`blocked`) instead of skipping dates or changing exits.
   Provider failures/backoff, empty balance, and solve-budget exhaustion remain
   errors. Three consecutive target rejections disable further paid attempts
   for the process. No proxyless fallback, cross-session token reuse or secrets
@@ -108,23 +120,25 @@ xvfb-run -a python3 smoke.py --fresh-cookie-each-case LHR-JFK:2027-03-17
 ./run.sh --resume-run 19
 
 # Offline regression tests:
-python3 -m unittest -q test_scraper test_imperva test_sweep_recovery test_nonecap
+python3 -m unittest -q test_scraper test_imperva test_sweep_recovery test_nonecap test_frames
 ```
 
 Overlapping sweeps are rejected with exit 75. A run with any failed or untested
 date is `partial` (nonzero exit), never `ok`. Fatal startup/login is `error`.
-Retries are bounded (`--attempts`, default 2), with one same-session cookie
-recovery per attempt. Proxy selection and browser reopening after a failure
-happen inside the next guarded date attempt. Reopening failures consume the
-retry budget; exhausted dates are recorded as errors and later dates continue.
-The initial startup/login still fails fast rather than repeatedly sending OTPs.
-Only classified protection failures trigger proxy
-cooldown; cooldown waits cooperatively renew due bearer tokens.
+Retries are bounded (`--attempts`, default 2), with one same-session free
+renewal per attempt for actual reese84/cookie failures. Healthy Chrome survives
+ordinary date errors. A broken Chrome is reopened inside the next guarded
+attempt, on the same exit, and reopening failures consume that retry budget.
+Ordinary exhausted dates remain errors; unresolved CAPTCHA/protection pauses
+with later dates pending. The initial startup/login still fails fast rather
+than repeatedly sending OTPs. A paused run closes cleanly after saving the
+private cookie/UA checkpoint; it does not keep a live browser daemon running.
 `--resume-run` reuses a complete daily manifest in an existing run, retaining
 verified dates and retrying pending/error dates. It appends observations/offers;
 only run metadata is updated. Never start it alongside another account job.
 Useful options: `--routes`, `--days` (0–365), `--limit-dates`, `--proxy`,
-`--uses-per-proxy`, `--cooldown`, `--pace`, `--resume-run`.
+`--pace`, `--resume-run`. Legacy `--uses-per-proxy`/`--cooldown` no longer rotate
+or discard a solved session.
 
 ### Scheduling on the VPS
 

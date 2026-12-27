@@ -174,7 +174,7 @@ class ChallengeSubmission(unittest.TestCase):
         flow.submit.assert_called_once()
         provider.feedback.assert_called_once_with("solve_Test1", "accepted", "protected_amadeus_json")
 
-    def test_reappearing_challenge_reports_rejection_without_another_paid_solve(self):
+    def test_unchanged_widget_does_not_mean_rejection_or_trigger_another_paid_solve(self):
         from imperva import ImpervaBrowser, ImpervaError
         from test_imperva import FakeCDP, network_response
         c, provider = FakeCDP(), Mock()
@@ -189,11 +189,14 @@ class ChallengeSubmission(unittest.TestCase):
             c.queued = network_response("again", url, "POST", "Document", 200);c.bodies["again"] = MARKUP
             return Solution("solve_Test1", "P1_private")
         flow.submit.side_effect = submit;imp.hcaptcha = flow
+        import time
+        imp.widget_since = time.monotonic() - 2
         with self.assertRaises(ImpervaError) as error:
-            imp.wait_action("FlexPricerAwardAvailability.action")
-        self.assertEqual(error.exception.kind, "hcaptcha_rejected")
+            imp.wait_action("FlexPricerAwardAvailability.action", timeout=0.02)
+        self.assertEqual(error.exception.kind, "hcaptcha_unresolved")
+        self.assertTrue(error.exception.pause_scan)
         flow.submit.assert_called_once()
-        provider.feedback.assert_called_once_with("solve_Test1", "rejected", "hcaptcha_reappeared")
+        provider.feedback.assert_called_once_with("solve_Test1", "unknown", "protected_response_missing")
 
     def test_rejected_token_is_reported_and_never_resubmits_form(self):
         cdp, provider = Mock(), Mock()

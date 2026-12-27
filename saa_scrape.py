@@ -35,6 +35,7 @@ from urllib.parse import unquote, urlencode
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdp import Chrome
 from imperva import ImpervaBrowser
+import session_state
 from nonecap import NoneCapClient
 from route_validation import validate_stored_row, RouteMismatch, save_evidence
 
@@ -358,14 +359,17 @@ class SAABrowser:
         os.chmod(root, 0o700)
         self.chrome = Chrome(os.path.join(root, identity), port=port, proxy=proxy, swiftshader=False)
         self.cdp = self.chrome.cdp
-        self.cdp.call("Network.enable", {"maxTotalBufferSize": 64000000, "maxResourceBufferSize": 8000000, "enableDurableMessages": True})
+        self.cdp.call("Network.enable", {"maxTotalBufferSize": 64000000, "maxResourceBufferSize": 8000000, "maxPostDataSize": 1048576, "enableDurableMessages": True})
         self.cdp.call("Runtime.enable")
+        self.session_path = os.path.join(root, identity, "imperva-session.json")
+        saved_ua = session_state.load(self.session_path).get("user_agent")
+        self.booking_user_agent = saved_ua if session_state.valid_ua(saved_ua) else CHROME_UA
         self.set_linux_ua()
         self.state = self._load_state()
         self.imperva = ImpervaBrowser(self.cdp, log, os.path.join(HOME, "imperva-evidence"),
             solver=NONECAP_CLIENT, proxy=proxy,
-            get_user_agent=lambda: self.cdp.eval("navigator.userAgent"),
-            set_user_agent=self.set_booking_user_agent)
+            get_user_agent=lambda: self.booking_user_agent,
+            set_user_agent=self.set_booking_user_agent, state_path=self.session_path)
 
     def set_linux_ua(self):
         self.cdp.call("Emulation.setTimezoneOverride", {"timezoneId": BROWSER_TZ})
@@ -381,7 +385,7 @@ class SAABrowser:
         self.set_mac_ua()
 
     def set_mac_ua(self):
-        if getattr(self, "booking_user_agent", None):
+        if getattr(self, "booking_user_agent", None) and self.booking_user_agent != CHROME_UA:
             ua = self.booking_user_agent
             platform = "MacIntel" if "Macintosh" in ua else "Win32" if "Windows" in ua else "Linux x86_64"
             self.cdp.call("Emulation.setUserAgentOverride", {"userAgent": ua, "platform": platform, "acceptLanguage": "en-US,en;q=0.9"})
@@ -411,8 +415,19 @@ class SAABrowser:
             os.fsync(f.fileno())
         os.replace(tmp, STATE_PATH)
 
+    def is_alive(self):
+        if self.chrome.proc is None or self.chrome.proc.poll() is not None:
+            return False
+        try:
+            self.cdp.call("Browser.getVersion", timeout=5)
+            self.cdp.call("Runtime.evaluate", {"expression": "1", "returnByValue": True}, timeout=5)
+            return True
+        except Exception:
+            return False
+
     def close(self):
         if getattr(self, "imperva", None):
+            self.imperva.save_session()
             self.imperva._captcha_feedback("unknown", "browser_closed_before_verdict")
         self.chrome.close()
 
@@ -820,7 +835,9 @@ def amadeus_post(cdp, resource, payload, jsessionid=None, headers=None, timeout=
     if jsessionid:
         url += ";jsessionid=" + jsessionid
     h["referer"] = AMADEUS_BASE + "Override.action"
-    return cdp.js_fetch(url, method="POST", headers=h, body=body, timeout=timeout)
+    response = cdp.js_fetch(url, method="POST", headers=h, body=body, timeout=timeout, raw=True)
+    response["requestBody"] = body
+    return response
 
 
 def dispatcher_params(fpr, date_str=None):
@@ -921,7 +938,7 @@ def keep_session_alive():
                     continue
                 state = SAABrowser._load_state()
                 if state.get("refresh_token") and time.time() - state.get("issued_at", 0) >= REFRESH_AFTER:
-                    browser = SAABrowser(proxy=PROXIES[0], port=CDP_PORT)
+                    browser = SAABrowser(proxy=PROXIES[int(CONFIG.get("proxy_index", 0))], port=CDP_PORT)
                     try:
                         browser.ensure_login(force_refresh=True, allow_full_login=False)
                     finally:
@@ -942,9 +959,9 @@ def main():
     p.add_argument("--limit-dates", type=int, default=0, help="Test first N dates; deliberately marks the run partial")
     p.add_argument("--attempts", type=int, default=2, help="Bounded attempts per date")
     p.add_argument("--keepalive", action="store_true", help="Keep rotating existing session between scheduled sweeps; no OTPs")
-    p.add_argument("--proxy", type=int, default=0, help="Initial proxy index (0-2)")
+    p.add_argument("--proxy", type=int, default=int(CONFIG.get("proxy_index", 0)), help="Pinned proxy index (config proxy_index, otherwise 0)")
     p.add_argument("--cooldown", type=int, default=600, help="Seconds to cool down a proxy after an Imperva challenge")
-    p.add_argument("--uses-per-proxy", type=int, default=0, help="Proactive rotation after N dates; 0 keeps a verified browser/proxy identity")
+    p.add_argument("--uses-per-proxy", type=int, default=0, help="Deprecated; rotation disabled to preserve solved sessions")
     p.add_argument("--resume-run", type=int, help="Resume an interrupted/partial run, retrying pending/error dates only")
     p.add_argument("--pace", type=float, default=1.0, help="Seconds between daily searches")
     args = p.parse_args()

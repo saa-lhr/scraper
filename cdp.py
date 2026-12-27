@@ -136,13 +136,12 @@ class CDP:
             if len(self._events) > 2000:
                 del self._events[:1000]
 
-    def eval(self, expression, await_promise=True, return_by_value=True, timeout=120):
-        res = self.call("Runtime.evaluate", {
-            "expression": expression,
-            "awaitPromise": await_promise,
-            "returnByValue": return_by_value,
-            "userGesture": True,
-        }, timeout=timeout)
+    def eval(self, expression, await_promise=True, return_by_value=True, timeout=120, context_id=None, session_id=None):
+        params = {"expression": expression, "awaitPromise": await_promise,
+                  "returnByValue": return_by_value, "userGesture": True}
+        if context_id is not None:
+            params["contextId"] = context_id
+        res = self.call("Runtime.evaluate", params, timeout=timeout, session_id=session_id)
         if "exceptionDetails" in res:
             raise RuntimeError(f"JS error: {res['exceptionDetails']}")
         return res.get("result", {}).get("value")
@@ -227,7 +226,7 @@ class CDP:
                 self.call("Target.detachFromTarget", {"sessionId": sid})
         return False
 
-    def js_fetch(self, url, method="GET", headers=None, body=None, timeout=120, raw=False):
+    def js_fetch(self, url, method="GET", headers=None, body=None, timeout=120, raw=False, context_id=None, session_id=None):
         """Perform a fetch() from the current page origin, returning
         {status, headers, body} (body parsed as JSON when possible unless raw=True)."""
         js = r"""
@@ -249,7 +248,7 @@ class CDP:
         })()
         """ % (json.dumps(url), json.dumps(method), json.dumps(headers or None),
                json.dumps(body), json.dumps(body))
-        out = self.eval(js, timeout=timeout)
+        out = self.eval(js, timeout=timeout, context_id=context_id, session_id=session_id)
         if not isinstance(out, dict):
             raise RuntimeError(f"js_fetch bad result: {out!r}")
         if not raw:

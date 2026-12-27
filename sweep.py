@@ -15,8 +15,12 @@ def requested_dates(today, days):
     return [today + timedelta(days=i) for i in range(days + 1)]
 
 
+class ScanPaused(RuntimeError):
+    """Unresolved protection must not skip dates or rotate away from a CAPTCHA."""
+
+
 def search_date(s, browser, origin, destination, date):
-    """One bounded recovery on the SAME browser/proxy before any rotation."""
+    """One bounded, cookie-preserving free renewal in the same browser/proxy."""
     protection = browser.imperva
     for recovery in range(2):
         try:
@@ -152,8 +156,9 @@ def run_sweep(s, args):
                  calendar_inserted=db.conn.execute("SELECT COUNT(*) FROM calendar_prices WHERE run_id=?", (run_id,)).fetchone()[0])
     browser = None
     status = "partial" if len(selected) != len(dates) else "ok"
-    pm = s.ProxyManager(len(s.PROXIES), initial=args.proxy, cooldown=args.cooldown,
-                        max_uses=args.uses_per_proxy)
+    pm = s.ProxyManager(len(s.PROXIES), initial=args.proxy, cooldown=args.cooldown, max_uses=0)
+    if args.uses_per_proxy:
+        s.log("Proactive proxy rotation disabled: preserving paid clearance and the pinned session")
     s.log(f"Run #{run_id}: {len(routes)} routes, UTC {today} through {dates[-1]} inclusive; "
           f"{len(dates)} dates/route, testing {len(selected)}; both cabins")
 
@@ -168,16 +173,6 @@ def run_sweep(s, args):
         browser.ensure_login()
         pm.current = index
         pm.uses[index] = 0
-
-    def renew_during_wait():
-        state = s.SAABrowser._load_state()
-        if state.get("refresh_token") and time.time() - state.get("issued_at", 0) >= s.REFRESH_AFTER:
-            if browser is None:
-                open_browser(pm.current)
-            else:
-                browser.ensure_login()
-
-    pm.wait_hook = renew_during_wait
 
     try:
         # Append a manifest before touching the network. If interrupted or only
@@ -197,8 +192,8 @@ def run_sweep(s, args):
                 detail = "Not attempted"
                 for attempt in range(args.attempts):
                     try:
-                        if browser is None or (pm.max_uses and pm.uses[pm.current] >= pm.max_uses):
-                            open_browser(pm.next_proxy())
+                        if browser is None:
+                            open_browser(pm.current)  # Broken CDP only; never switch exits.
                         flights, cells, detail = search_date(s, browser, origin, destination, date)
                         pm.note_use()
                         break
@@ -207,15 +202,18 @@ def run_sweep(s, args):
                         detail = str(exc)[:300]
                         s.log(f"[{route} {date}] unresolved ({attempt + 1}/{args.attempts}): {detail}")
                         flights = None
-                        if browser:
+                        if isinstance(exc, ImpervaError) and exc.pause_scan:
+                            stats["anchors_failed"] += 1
+                            db.observe(run_id, origin, destination, date.isoformat(), "error", detail)
+                            raise ScanPaused(detail) from None
+                        if browser and not browser.is_alive():
+                            s.log("Chrome/CDP is unhealthy; reopening SAME proxy using its private session checkpoint")
                             browser.close()
                             browser = None
-                        blocked = isinstance(exc, ImpervaError) and exc.cooldown
-                        if blocked:
-                            pm.mark_blocked(pm.current, reason=exc.kind)
-                        # Leave browser unset. The next guarded attempt selects
-                        # the proxy and reopens it, so startup/login/cooldown
-                        # failures consume retries rather than aborting the run.
+                        else:
+                            s.log("Retrying in place: retaining Chrome, proxy, booking UA and cookies")
+                        # Reopening remains inside the NEXT guarded attempt.
+                        # Transport/tripFlow failures never discard a healthy session.
                 if flights is None:
                     status = "partial"
                     stats["anchors_failed"] += 1
@@ -231,6 +229,9 @@ def run_sweep(s, args):
                     s.log(f"[{route} {date}] verified: {len(flights)} offers; {detail}")
                 if args.pace:
                     time.sleep(args.pace)
+    except ScanPaused as exc:
+        status = "blocked"
+        s.log(f"Scan paused rather than skipping protection or rotating proxies: {exc}; resume run #{run_id} after resolution")
     except KeyboardInterrupt:
         status = "interrupted"
     except Exception as exc:
