@@ -169,7 +169,7 @@ class Coverage(unittest.TestCase):
             args = SimpleNamespace(routes="LHR-JFK", days=days, limit_dates=limit, proxy=0,
                                    cooldown=0, uses_per_proxy=8, attempts=1, pace=0)
             original_db = s.DB
-            with patch.object(s, "DB", side_effect=lambda: original_db(path)), \
+            with patch.object(s, "HOME", tmp), patch.object(s, "DB", side_effect=lambda: original_db(path)), \
                  patch.object(s, "SAABrowser"), patch.object(s, "PROXIES", [("x", 1, "u", "p")]), \
                  patch.object(s, "log"), patch.object(sweep, "search_date") as search:
                 if fail:
@@ -217,7 +217,7 @@ class Coverage(unittest.TestCase):
             db.close()
             args = SimpleNamespace(routes=None, days=365, limit_dates=0, proxy=0, cooldown=0,
                                    uses_per_proxy=0, attempts=1, pace=0, resume_run=run_id)
-            with patch.object(s, "DB", side_effect=lambda: original_db(path)), patch.object(s, "SAABrowser"), \
+            with patch.object(s, "HOME", tmp), patch.object(s, "DB", side_effect=lambda: original_db(path)), patch.object(s, "SAABrowser"), \
                  patch.object(s, "PROXIES", [("x", 1, "u", "p")]), patch.object(s, "log"), \
                  patch.object(sweep, "search_date", return_value=([], [], "SAA FPR code 66002")) as search:
                 self.assertEqual(sweep.run_sweep(s, args), 0)

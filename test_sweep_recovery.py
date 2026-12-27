@@ -15,6 +15,7 @@ NO_SEATS = ([], [], "SAA FPR code 66002 for this requested date only")
 def browser(login_error=None, alive=True):
     value = Mock()
     value.is_alive.return_value = alive
+    value.imperva.pending_captcha = None
     if login_error is not None:
         value.ensure_login.side_effect = login_error
     return value
@@ -27,7 +28,7 @@ class SweepRecovery(unittest.TestCase):
             db_type = s.DB
             args = SimpleNamespace(routes="LHR-JFK", days=days, limit_dates=0, proxy=0,
                                    cooldown=0, uses_per_proxy=uses, attempts=attempts, pace=0)
-            with patch.object(s, "DB", side_effect=lambda: db_type(path)), \
+            with patch.object(s, "HOME", tmp), patch.object(s, "DB", side_effect=lambda: db_type(path)), \
                  patch.object(s, "PROXIES", [("p0", 1, "u", "p"), ("p1", 1, "u", "p")]), \
                  patch.object(s, "SAABrowser", side_effect=browsers) as start, \
                  patch.object(s.ProxyManager, "next_proxy", side_effect=AssertionError("Must not rotate")), \
@@ -124,6 +125,39 @@ class SweepRecovery(unittest.TestCase):
         code, run, _, start, search, _ = self.simulate([browser()], [NO_SEATS] * 3, days=2, uses=1)
         self.assertEqual((code, run[:3]), (0, ("ok", 3, 0)))
         start.assert_called_once(); self.assertEqual(search.call_count, 3)
+
+    def test_low_yield_rotation_occurs_only_after_validated_date_commit(self):
+        from types import SimpleNamespace
+        a, b = browser(), browser()
+        client = SimpleNamespace(before_submit=None)
+        def work(module, warm, origin, dest, date):
+            index = 0 if warm is a else 1
+            client.before_submit((f'p{index}', 1, 'u', 'p'))
+            return NO_SEATS
+        with patch.object(s, 'NONECAP_CLIENT', client):
+            code, run, latest, start, search, _ = self.simulate([a, b], work, days=3)
+        self.assertEqual((code, run[:3]), (0, ('ok', 4, 0)))
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(start.call_args_list[0].kwargs['proxy'][0], 'p0')
+        self.assertEqual(start.call_args_list[1].kwargs['proxy'][0], 'p1')
+        self.assertEqual([call.args[1] for call in search.call_args_list], [a, a, a, b])
+        self.assertTrue(all(row[2] == 'no_seats' for row in latest))
+        self.assertIsNone(client.before_submit)
+
+    def test_rest_request_never_switches_an_unresolved_captcha(self):
+        from types import SimpleNamespace
+        warm = browser(); client = SimpleNamespace(before_submit=None)
+        calls = []
+        def work(module, value, origin, dest, date):
+            client.before_submit(('p0', 1, 'u', 'p')); calls.append(date)
+            if len(calls) == 3: raise ImpervaError('hcaptcha_unresolved', 200)
+            return NO_SEATS
+        with patch.object(s, 'NONECAP_CLIENT', client):
+            code, run, latest, start, _, _ = self.simulate([warm], work, days=3)
+        self.assertEqual((code, run[:3]), (1, ('blocked', 2, 1)))
+        start.assert_called_once()
+        self.assertEqual([r[2] for r in latest], ['no_seats']*4 + ['error']*2 + ['pending']*2)
+        self.assertIsNone(client.before_submit)
 
     def test_initial_login_still_fails_fast_without_otp_retry_storm(self):
         code, run, latest, start, search, _ = self.simulate([browser(RuntimeError("password login failed"))], [])

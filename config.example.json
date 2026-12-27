@@ -4,6 +4,15 @@
   "email": "saa1@crhome.us",
   "imap_server": "sunfire.mxrouting.net",
   "imap_password": "YOUR_IMAP_PASSWORD",
+  "proxy_index": 0,
+  "proxy_health": {
+    "min_dates": 20,
+    "short_grants": 2,
+    "cooldown_seconds": 1800,
+    "global_short_grants": 6,
+    "window_seconds": 1800,
+    "guard_seconds": 1800
+  },
   "proxies": [
     ["HOST1", "PORT1", "USER", "PASSWORD"],
     ["HOST2", "PORT2", "USER", "PASSWORD"],

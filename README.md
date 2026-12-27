@@ -34,16 +34,25 @@ requesting a date does not guarantee the airline offers inventory that far out.
   Chrome durable network buffers preserve the sensor response across the site's
   automatic navigation. Merely finding an old cookie is not a successful solve.
   A protected Amadeus HTTP 200/structured-JSON response then verifies acceptance.
-  The server's `renewInSec` is tracked as a renewal hint, not proof a working
-  cookie has expired. Native renewal/recovery does not delete existing cookies.
+  The server's `renewInSec` schedules an actual bounded native renewal attempt.
+  The same browser loads the observed same-origin sensor script, retaining all
+  cookies. A fresh sensor HTTP200/token + matching cookie confirms renewal;
+  an old cookie/backend400 does NOT. If no new receipt arrives, the provider
+  deadline stays unchanged and a separate persisted 60-second retry timer is
+  used. Native recovery gets a free-sensor grace period before paid CAPTCHA.
+  No sensor payload is fabricated and renewal never deletes paid-clearance cookies.
 * **Recovery:** keep the **same Chrome, proxy, booking UA and cookies** through
   recoverable network, upstream and tripFlow failures. Only an actually dead or
   unresponsive Chrome/CDP is reopened, still on the same proxy. Separate private
   profiles contain a 0600 `imperva-session.json` cookie/UA checkpoint so clean
   restarts can retain session-only clearance cookies. No P1 token or API key is
   checkpointed. A fresh protected response must confirm continued acceptance.
-  Automatic/proactive proxy rotation is disabled (the old option is accepted
-  with a warning). `--proxy` or private config `proxy_index` pins the exit.
+  Healthy sessions stay on their proxy. Two successive paid-clearance samples
+  yielding fewer than **20 completed dates** request a **30-minute cooldown**;
+  switching happens only AFTER the current challenge is solved and its date
+  validated/stored. The next ready healthier/unused proxy restores its own
+  checkpoint. An unresolved CAPTCHA never triggers rotation. If no proxy is
+  ready, the run pauses instead of looping around the pool.
   Login temporarily uses its Linux UA, then restores the saved booking/solver UA.
 * **Diagnostics:** hCAPTCHA markup, an explicit Imperva iframe/incident page,
   reese84 challenge HTML, HTTP 403/429, network failures and missing actions
@@ -68,7 +77,12 @@ requesting a date does not guarantee the airline offers inventory that far out.
   wrapper pause the scan (`blocked`) instead of skipping dates or changing exits.
   Provider failures/backoff, empty balance, and solve-budget exhaustion remain
   errors. Three consecutive target rejections disable further paid attempts
-  for the process. No proxyless fallback, cross-session token reuse or secrets
+  for the process. A separate persistent yield guard pauses BEFORE another paid
+  request after **six consecutive short-clearance samples within 30 minutes**.
+  Its 30-minute pause, per-proxy cooldowns, counters and preferred exit survive
+  cron/restarts in private `proxy-health.json`. Idle gaps over 30 minutes are not
+  labeled poor reputation. Only validated route/date completions count as work.
+  No proxyless fallback, cross-session token reuse or secrets
   in logs. `nonecap-events.jsonl` is a private append-only outcome audit.
 * **Route validation:** checks echoed airport pairs when present and checks
   every parsed itinerary's first/last airport, departure date and segment
@@ -98,7 +112,8 @@ For optional NoneCap, copy `nonecap.example.json` to gitignored `nonecap.json`,
 chmod it to 600, and supply the API key (or set `NONECAP_API_KEY`). The private
 config controls `max_solves_per_run` (default **50**) and `timeout_seconds`
 (default **150**). The budget is shared across browser/proxy rotations within
-one process invocation; restarting/resuming launches a new budget. Failed
+one process invocation; restarting/resuming launches a new process budget.
+The persistent yield guard/cooldowns do NOT reset with that new budget. Failed
 or ambiguous submissions are never blindly recreated; pending tasks are
 cancelled when possible. API keys with billing/auth errors are disabled until
 restart/configuration repair. Provider Retry-After delays are honored.
@@ -120,7 +135,7 @@ xvfb-run -a python3 smoke.py --fresh-cookie-each-case LHR-JFK:2027-03-17
 ./run.sh --resume-run 19
 
 # Offline regression tests:
-python3 -m unittest -q test_scraper test_imperva test_sweep_recovery test_nonecap test_frames
+python3 -m unittest -q test_scraper test_imperva test_sweep_recovery test_nonecap test_frames test_proxy_health
 ```
 
 Overlapping sweeps are rejected with exit 75. A run with any failed or untested
@@ -137,8 +152,25 @@ private cookie/UA checkpoint; it does not keep a live browser daemon running.
 verified dates and retrying pending/error dates. It appends observations/offers;
 only run metadata is updated. Never start it alongside another account job.
 Useful options: `--routes`, `--days` (0–365), `--limit-dates`, `--proxy`,
-`--pace`, `--resume-run`. Legacy `--uses-per-proxy`/`--cooldown` no longer rotate
-or discard a solved session.
+`--pace`, `--resume-run`, `--cooldown` (low-yield rest duration). `--proxy` is
+an initial preference, not permanent pinning; otherwise the persisted health
+choice/config `proxy_index` is used. Legacy `--uses-per-proxy` count rotation
+remains ignored. Private `config.json` can override the conservative defaults:
+
+```json
+"proxy_health": {
+  "min_dates": 20,
+  "short_grants": 2,
+  "cooldown_seconds": 1800,
+  "global_short_grants": 6,
+  "window_seconds": 1800,
+  "guard_seconds": 1800
+}
+```
+
+Do not delete `proxy-health.json` to get around an active guard. Corrupt or
+unwritable state fails closed before paid submissions. Existing cookie/UA
+checkpoints remain private in their respective profiles.
 
 ### Scheduling on the VPS
 

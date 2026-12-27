@@ -880,7 +880,7 @@ def is_blocked_page(fpr):
 
 
 class ProxyManager:
-    """Rotate the residential exits and cool down any IP Imperva escalates to hCaptcha."""
+    """Legacy manual helper; production sweep uses persistent proxy_health policy."""
 
     def __init__(self, count, initial=0, cooldown=600, max_uses=8):
         self.count = count
@@ -959,15 +959,16 @@ def main():
     p.add_argument("--limit-dates", type=int, default=0, help="Test first N dates; deliberately marks the run partial")
     p.add_argument("--attempts", type=int, default=2, help="Bounded attempts per date")
     p.add_argument("--keepalive", action="store_true", help="Keep rotating existing session between scheduled sweeps; no OTPs")
-    p.add_argument("--proxy", type=int, default=int(CONFIG.get("proxy_index", 0)), help="Pinned proxy index (config proxy_index, otherwise 0)")
-    p.add_argument("--cooldown", type=int, default=600, help="Seconds to cool down a proxy after an Imperva challenge")
-    p.add_argument("--uses-per-proxy", type=int, default=0, help="Deprecated; rotation disabled to preserve solved sessions")
+    p.add_argument("--proxy", type=int, default=None, help="Initial proxy preference; otherwise use persisted health choice/config proxy_index")
+    p.add_argument("--cooldown", type=int, default=None, help="Low-yield proxy rest in seconds (default 1800 or proxy_health config)")
+    p.add_argument("--uses-per-proxy", type=int, default=0, help="Deprecated count-based rotation; measured health switching is automatic")
     p.add_argument("--resume-run", type=int, help="Resume an interrupted/partial run, retrying pending/error dates only")
     p.add_argument("--pace", type=float, default=1.0, help="Seconds between daily searches")
     args = p.parse_args()
     if not CONFIG or not PROXIES:
         p.error("Copy config.example.json to config.json and supply credentials/proxies first")
-    if not 0 <= args.days <= HORIZON_DAYS or args.limit_dates < 0 or args.attempts < 1 or args.pace < 0:
+    if (not 0 <= args.days <= HORIZON_DAYS or args.limit_dates < 0 or args.attempts < 1 or args.pace < 0
+            or args.cooldown is not None and args.cooldown < 0):
         p.error("Invalid date horizon, limit, attempts or pace")
     if args.keepalive:
         return keep_session_alive()

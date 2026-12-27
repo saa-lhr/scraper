@@ -3,8 +3,11 @@ import json
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
+from pathlib import Path
 
 from imperva import ImpervaError
+from nonecap import NoneCapError
+from proxy_health import HealthPolicy, Settings
 from route_validation import RouteMismatch, validate_flights, validate_response_context, save_evidence
 
 
@@ -156,9 +159,11 @@ def run_sweep(s, args):
                  calendar_inserted=db.conn.execute("SELECT COUNT(*) FROM calendar_prices WHERE run_id=?", (run_id,)).fetchone()[0])
     browser = None
     status = "partial" if len(selected) != len(dates) else "ok"
-    pm = s.ProxyManager(len(s.PROXIES), initial=args.proxy, cooldown=args.cooldown, max_uses=0)
+    pm = None
+    solver = getattr(s, "NONECAP_CLIENT", None)
+    previous_guard = solver.before_submit if solver is not None else None
     if args.uses_per_proxy:
-        s.log("Proactive proxy rotation disabled: preserving paid clearance and the pinned session")
+        s.log("Legacy count-based rotation ignored; using measured clearance yield and cooldown")
     s.log(f"Run #{run_id}: {len(routes)} routes, UTC {today} through {dates[-1]} inclusive; "
           f"{len(dates)} dates/route, testing {len(selected)}; both cabins")
 
@@ -172,7 +177,6 @@ def run_sweep(s, args):
         browser = s.SAABrowser(proxy=proxy, port=s.CDP_PORT)
         browser.ensure_login()
         pm.current = index
-        pm.uses[index] = 0
 
     try:
         # Append a manifest before touching the network. If interrupted or only
@@ -182,6 +186,15 @@ def run_sweep(s, args):
                 origin, destination = route.split("-")
                 for date in dates:
                     db.observe(run_id, origin, destination, date.isoformat(), "pending")
+        config = getattr(s, "CONFIG", {})
+        health_config = dict(config.get("proxy_health", {}))
+        if getattr(args, "cooldown", None) is not None:
+            health_config["cooldown_seconds"] = args.cooldown
+        pm = HealthPolicy(s.PROXIES, Path(s.HOME) / "proxy-health.json", initial=args.proxy,
+                          fallback=int(config.get("proxy_index", 0)), settings=Settings.from_config(health_config), log=s.log)
+        pm.start()
+        if solver is not None:
+            solver.before_submit = pm.before_submit
         open_browser(pm.current)
         for route in routes:
             origin, destination = route.split("-")
@@ -193,9 +206,8 @@ def run_sweep(s, args):
                 for attempt in range(args.attempts):
                     try:
                         if browser is None:
-                            open_browser(pm.current)  # Broken CDP only; never switch exits.
+                            open_browser(pm.current)  # Retry or completed-boundary health switch only.
                         flights, cells, detail = search_date(s, browser, origin, destination, date)
-                        pm.note_use()
                         break
                     except Exception as exc:
                         # Do not log response bodies, ENC links, tokens or profile data.
@@ -227,8 +239,18 @@ def run_sweep(s, args):
                     stats["anchors_ok"] += 1
                     stats["dispatchers_ok"] += int(not detail.startswith("SAA FPR code"))
                     s.log(f"[{route} {date}] verified: {len(flights)} offers; {detail}")
+                    if pm.rest_pending and browser.imperva.pending_captcha is not None:
+                        raise ScanPaused("Unresolved CAPTCHA; refusing a proxy switch")
+                    next_index = pm.complete()
+                    if next_index is not None:
+                        s.log(f"Switching to proxy index {next_index} at a completed-search boundary; retaining per-proxy checkpoints")
+                        browser.close()
+                        browser = None
                 if args.pace:
                     time.sleep(args.pace)
+    except NoneCapError as exc:
+        status = "blocked"
+        s.log(f"Scan paused by persistent clearance/spending policy: {exc}; no additional paid request")
     except ScanPaused as exc:
         status = "blocked"
         s.log(f"Scan paused rather than skipping protection or rotating proxies: {exc}; resume run #{run_id} after resolution")
@@ -242,6 +264,8 @@ def run_sweep(s, args):
             if browser:
                 browser.close()
         finally:
+            if solver is not None:
+                solver.before_submit = previous_guard
             db.finish_run(run_id, status, **stats,
                           notes=f"Daily inclusive coverage; {len(dates)} requested dates per route, "
                                 f"{len(selected)} selected. See search_observations for pending/error cells.")

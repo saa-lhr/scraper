@@ -244,12 +244,14 @@ class Frames(unittest.TestCase):
         self.assertTrue(imp.cookie_verified)
         self.assertEqual(len([call for call in c.calls if call[0] == "Network.getResponseBody"]), 1)
 
-    def test_known_clearance_survives_provider_renewal_hint_without_cookie_deletion(self):
+    def test_due_hint_performs_real_renewal_without_cookie_deletion(self):
         c, imp, _, _ = self.controller()
         imp.renew_at = 0
         before = len([call for call in c.calls if call[0] == "navigate"])
+        c.mint("renewed")
         imp.bootstrap()
-        self.assertEqual(len([call for call in c.calls if call[0] == "navigate"]), before)
+        self.assertEqual(len([call for call in c.calls if call[0] == "navigate"]), before + 1)
+        self.assertEqual(imp.token, "renewed")
         self.assertTrue(imp.cookie_verified)
         self.assertFalse(any(method == "Network.deleteCookies" for method, _ in c.calls))
 

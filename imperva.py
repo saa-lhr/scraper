@@ -6,12 +6,13 @@ children; a successful paid solve's cookies/UA are kept across requests.
 import base64
 from datetime import datetime, timezone
 import hashlib
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urljoin, parse_qs
 import uuid
 
 from book_requests import replay, allowed
@@ -52,6 +53,24 @@ def protected_json(obj):
     return isinstance(page, dict) and ("business" in page or "errorList" in page)
 
 
+def sensor_url(url):
+    try:
+        u = urlsplit(url or "")
+        return (u.scheme == "https" and u.hostname == "book.flysaa.com" and u.port in (None, 443)
+                and not u.username and ".action" not in u.path and u.path != "/_Incapsula_Resource")
+    except ValueError:
+        return False
+
+
+class ScriptSources(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script" and dict(attrs).get("src"):
+            self.urls.append(dict(attrs)["src"])
+
+
 class ImpervaError(RuntimeError):
     def __init__(self, kind, status=None, artifact=None):
         self.kind, self.status, self.artifact = kind, status, artifact
@@ -78,14 +97,17 @@ class ImpervaError(RuntimeError):
 
 class ImpervaBrowser:
     def __init__(self, cdp, log, evidence_dir, timeout=75, *, solver=None, proxy=None,
-                 get_user_agent=None, set_user_agent=None, state_path=None, frame_wait=25):
+                 get_user_agent=None, set_user_agent=None, state_path=None, frame_wait=25, renewal_timeout=20):
         self.cdp, self.log = cdp, log
         self.evidence_dir, self.state_path = Path(evidence_dir), state_path
-        self.timeout, self.frame_wait = timeout, frame_wait
+        self.timeout, self.frame_wait, self.renewal_timeout = timeout, frame_wait, renewal_timeout
+        self.script_urls, self.sensor_script_url, self.sensor_path = {}, None, None
+        self.renewal_retry_at = self.renewal_retry_epoch = 0
         self.get_user_agent = get_user_agent
         self.token = None
         self.renew_at = self.renew_epoch = 0
         self.sensor_status = self.sensor_received_at = self.renew_seconds = self.sensor_token = None
+        self.sensor_sequence = 0
         self.cookie_verified = False
         self.solver, self.pending_captcha = solver, None
         self.captcha_attempts, self.solver_error = 0, None
@@ -136,6 +158,10 @@ class ImpervaBrowser:
             missing = [c for c in cookies if (c["name"], c["domain"], c["path"]) not in current]
             if missing:
                 self.cdp.call("Network.setCookies", {"cookies": missing})
+        candidate = state.get("sensor_script_url")
+        self.sensor_script_url = candidate if sensor_url(candidate) else None
+        self.renewal_retry_epoch = state.get("renewal_retry_after") or 0
+        self.renewal_retry_at = time.monotonic() + max(0, self.renewal_retry_epoch - time.time())
         values = self.cookie_values()
         if len(values) == 1 and session_state.fingerprint(next(iter(values))) == state.get("reese_sha256"):
             self.token = next(iter(values))
@@ -155,7 +181,8 @@ class ImpervaBrowser:
             ua = self.get_user_agent()
             accepted = self.last_accepted if self.token == self.accepted_token and ua == self.accepted_ua else None
             session_state.save(self.state_path, cookies=self.cdp.cookies(BOOTSTRAP_URL),
-                user_agent=ua, renew_after=self.renew_epoch, last_accepted=accepted)
+                user_agent=ua, renew_after=self.renew_epoch, last_accepted=accepted,
+                sensor_script_url=self.sensor_script_url, renewal_retry_after=self.renewal_retry_epoch)
         except Exception:
             self.log("Imperva: session checkpoint could not be saved")
 
@@ -197,9 +224,15 @@ class ImpervaBrowser:
                     "frame_id": frame, "seen_at": time.monotonic()}
         if request.get("method") == "POST" and request.get("type") in ("XHR", "Fetch") and ".action" not in path:
             self.sensor_statuses.append(status)
-            if status == 200 and isinstance(obj, dict) and isinstance(obj.get("token"), str) and obj["token"]:
+            if (status == 200 and isinstance(obj, dict) and isinstance(obj.get("token"), str) and obj["token"]
+                    and isinstance(obj.get("renewInSec"), (int, float)) and obj["renewInSec"] > 0):
+                self.sensor_sequence += 1
                 self.token, self.sensor_status, self.sensor_received_at = obj["token"], status, time.time()
                 self.sensor_token = self.token
+                self.sensor_path = path
+                if path in self.script_urls:
+                    self.sensor_script_url = self.script_urls[path]
+                self.renewal_retry_at = self.renewal_retry_epoch = 0
                 seconds = obj.get("renewInSec")
                 self.renew_seconds = seconds if isinstance(seconds, (float, int)) and not isinstance(seconds, bool) and seconds > 0 else 600
                 delay = max(1, self.renew_seconds - min(30, self.renew_seconds / 10))
@@ -215,6 +248,7 @@ class ImpervaBrowser:
             self.actions[action] = response
         previous = self.documents.get((request.get("session_id"), frame), {})
         if request.get("type") == "Document" and previous.get("sequence", -1) <= request.get("sequence", 0):
+            self._remember_scripts(text, request.get("url", BOOTSTRAP_URL))
             self.documents[(request.get("session_id"), frame)] = response
             if frame == (self.main_frame_id or "main"):
                 self.document = response
@@ -273,6 +307,8 @@ class ImpervaBrowser:
             elif method == "Network.responseReceived" and key in self.requests:
                 r = p.get("response", {})
                 self.requests[key].update(url=r.get("url", self.requests[key]["url"]), status=int(r.get("status", 0)), type=p.get("type"))
+                if p.get("type") == "Script":
+                    self._remember_script(r.get("url", ""))
             elif method == "Network.loadingFinished" and key in self.requests and key not in self.finished:
                 self.finished.append(key)  # Arrival order, never an unordered set.
             elif method == "Network.loadingFailed" and key in self.requests:
@@ -292,6 +328,19 @@ class ImpervaBrowser:
                         pass  # Do not promote an unavailable body into a successful solve.
             self.finished.remove(key); self.requests.pop(key, None)
         self.failures, self.sensor_statuses = self.failures[-10:], self.sensor_statuses[-10:]
+
+    def _remember_script(self, url):
+        if sensor_url(url):
+            path = urlsplit(url).path
+            self.script_urls[path] = url
+            if path == self.sensor_path or parse_qs(urlsplit(url).query).get("d") == ["book.flysaa.com"]:
+                self.sensor_script_url = url
+
+    def _remember_scripts(self, html, base):
+        parser = ScriptSources()
+        parser.feed(html)
+        for src in parser.urls:
+            self._remember_script(urljoin(base, src))
 
     def _observe_children(self):
         """Read same-site iframe DOMs when network capture missed an early load.
@@ -337,7 +386,7 @@ class ImpervaBrowser:
             self.pending_challenge = None
             self.solver.feedback(result.id, outcome, reason)
 
-    def _solve_hcaptcha(self, response):
+    def _solve_hcaptcha(self, response, allow_paid=True):
         active = self.frame_tree.get(response.get("frame_id"), {})
         if (response.get("loader_id") and active.get("loaderId")
                 and response["loader_id"] != active["loaderId"]):
@@ -347,6 +396,8 @@ class ImpervaBrowser:
         try:
             challenge = parse_challenge(response["text"], response.get("url") or parent_url, parent_url=parent_url)
             digest = hashlib.sha256(json.dumps([challenge.sitekey, challenge.verify_url, challenge.rqdata, challenge.fields], sort_keys=True).encode()).hexdigest()
+            if not allow_paid:
+                return False  # Let the real native sensor complete first; never pay merely to obtain a renewal receipt.
             if self.pending_captcha:
                 if self.pending_challenge == digest:
                     return False  # Same widget still visible while its submission completes.
@@ -398,10 +449,10 @@ class ImpervaBrowser:
         replay(self.cdp, request)
         return True
 
-    def _protection(self, response):
+    def _protection(self, response, allow_paid=True):
         kind = classify(response.get("status", 0), response.get("text", ""))
         if kind == "hcaptcha":
-            if self._solve_hcaptcha(response):
+            if self._solve_hcaptcha(response, allow_paid=allow_paid):
                 return "submitted"
             return "waiting"
         if kind in {"imperva_block", "reese84", "http_forbidden"}:
@@ -415,7 +466,7 @@ class ImpervaBrowser:
             children = list(self.documents.values())
             for child in children:
                 if child is not response and classify(child.get("status", 0), child.get("text", "")) == "hcaptcha":
-                    if self._solve_hcaptcha(child):
+                    if self._solve_hcaptcha(child, allow_paid=allow_paid):
                         return "submitted"
                     return "waiting"
             if self.pending_captcha and time.monotonic() - self.wrapper_since > 2 and self.top_request:
@@ -445,18 +496,31 @@ class ImpervaBrowser:
 
     def bootstrap(self, force=False):
         values = self.cookie_values()
-        if not force and self.cookie_verified and values == {self.token}:
-            if time.monotonic() >= self.renew_at:
-                self.log("Imperva: renewal hint reached; retaining working clearance and allowing native renewal")
-                self.renew_at = time.monotonic() + 60
+        known = self.cookie_verified and values == {self.token}
+        now = time.monotonic()
+        if known and not force and (now < self.renew_at or now < self.renewal_retry_at):
             return
+        if self.pending_captcha:
+            raise ImpervaError("hcaptcha_unresolved")  # Never navigate away from an unresolved submission.
+        renewal = bool(known or force)
+        # Remember the site's actual script before leaving a completed search.
+        if renewal and not self.sensor_script_url:
+            try:
+                dom = self.cdp.eval("({url:location.href,html:document.documentElement.outerHTML})")
+                if isinstance(dom, dict) and urlsplit(dom.get("url", "")).hostname == "book.flysaa.com":
+                    self._remember_scripts(dom.get("html", ""), dom["url"])
+            except Exception:
+                pass
         self.captcha_attempts = 0
         self.widget_since = None
-        previous_sensor = self.sensor_received_at
+        previous_sensor = self.sensor_sequence
         self._reset_network()
         self.log("Imperva: native clearance check/renewal in same session (cookies NOT cleared)")
         self.cdp.navigate(BOOTSTRAP_URL, wait_until="none")
-        deadline = time.monotonic() + self.timeout
+        started = time.monotonic()
+        deadline = started + (min(self.timeout, self.renewal_timeout) if renewal else self.timeout)
+        injected, blocking = False, False
+        backend_reached = False
         while time.monotonic() < deadline:
             self.poll()
             if self.sensor_status == 200 and self.sensor_token and self.cookie_values() == {self.sensor_token}:
@@ -464,35 +528,54 @@ class ImpervaBrowser:
             for response in self.actions.values():
                 if response.get("status") == 200 and protected_json(response.get("json")):
                     self._verify_cookie(); self._captcha_feedback("accepted", "protected_bootstrap_json")
+                    self.protected_accepted = True
                     self.last_accepted, self.accepted_token = time.time(), self.token
                     self.accepted_ua = self.get_user_agent() if self.get_user_agent else None
                     self.save_session()
                     return
             candidates = list(self.documents.values())
-            # Child markup may arrive before/after the main document in a batch.
             candidates.sort(key=lambda r: classify(r.get("status", 0), r.get("text", "")) != "hcaptcha")
             for response in candidates:
-                result = self._protection(response)
+                grace = min(8, self.renewal_timeout / 2) if renewal else 0
+                result = self._protection(response, allow_paid=time.monotonic() - started >= grace)
                 if result == "submitted":
                     deadline = time.monotonic() + self.timeout
                     break
             blocking = any(classify(r.get("status", 0), r.get("text", "")) in
                            {"hcaptcha", "imperva_block", "reese84", "http_forbidden"} for r in self.documents.values())
-            if (not blocking and self.sensor_received_at != previous_sensor and self.cookie_verified
+            if (not blocking and self.sensor_sequence != previous_sensor and self.cookie_verified
                     and self.cookie_values() == {self.token}):
                 self.log(f"Imperva: sensor HTTP {self.sensor_status}; matching reese84 cookie installed; renewInSec={self.renew_seconds}")
                 self.save_session()
                 return
-            if (not blocking and self.document and self.document.get("status") == 400 and self.cookie_values()):
-                # Bare Override without ENC normally reaches backend Bad Request.
-                # Keep the cookie; require the next protected JSON as proof.
+            backend_reached = not blocking and self.document and self.document.get("status") == 400 and bool(self.cookie_values())
+            if renewal and not injected and not blocking and sensor_url(self.sensor_script_url):
+                if urlsplit(self.cdp.eval("location.href") or "").hostname == "book.flysaa.com":
+                    # Execute ONLY the native script observed on this site, in
+                    # the same real browser/UA/proxy. No fabricated sensor data.
+                    self.cdp.eval("""(() => {const s=document.createElement('script');
+                        s.src=%s; s.async=true; document.documentElement.appendChild(s); return true;})()""" % json.dumps(self.sensor_script_url))
+                    injected = True
+                    self.log("Imperva: executing observed native sensor for free renewal; all session cookies retained")
+            if backend_reached and not renewal:
                 self.log("Imperva: existing cookie retained; awaiting protected-response acceptance")
                 return
             if self.sensor_failure:
                 raise self.sensor_failure
+            if backend_reached and renewal and not self.sensor_script_url and time.monotonic() - started >= 2:
+                break  # No native script metadata yet; don't pretend a mint occurred.
             time.sleep(0.3)
+        if (renewal and known and not blocking and self.pending_captcha is None
+                and self.cookie_values() == {self.token}):
+            # A genuine attempt, but no new receipt. Keep the real provider
+            # deadline unchanged; use a separate retry timer, persisted across restarts.
+            self.renewal_retry_at, self.renewal_retry_epoch = time.monotonic() + 60, time.time() + 60
+            self.log("Imperva: free renewal NOT confirmed; existing cookie retained, retry in 60s; protected JSON still required")
+            self.save_session()
+            return
         self._captcha_feedback("unknown", "bootstrap_response_missing")
-        raise ImpervaError("hcaptcha_unresolved" if self.captcha_attempts else
+        raise ImpervaError("hcaptcha_unresolved" if self.captcha_attempts or self.widget_since is not None
+                           else "iframe_unresolved" if blocking else
                            "transport" if self.failures and not self.sensor_statuses else "sensor_timeout")
 
     def navigate(self, url):
@@ -542,6 +625,7 @@ class ImpervaBrowser:
             obj = None
         if response.get("status") == 200 and protected_json(obj):
             self._verify_cookie(); self._captcha_feedback("accepted", "protected_dispatcher_json")
+            self.protected_accepted = True
             self.last_accepted = time.time()
             self.accepted_token = self.token
             self.accepted_ua = self.get_user_agent() if self.get_user_agent else None

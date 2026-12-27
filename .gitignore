@@ -2,6 +2,8 @@
 config.json
 nonecap.json
 nonecap-events.jsonl
+proxy-health.json
+proxy-health.json.tmp
 route-evidence/
 nonecap-stage/
 auth.txt

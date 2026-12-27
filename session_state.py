@@ -60,7 +60,7 @@ def cookie_params(cookies):
     return result
 
 
-def save(path, *, cookies, user_agent, renew_after=None, last_accepted=None):
+def save(path, *, cookies, user_agent, renew_after=None, last_accepted=None, sensor_script_url=None, renewal_retry_after=0):
     if not path or not valid_ua(user_agent):
         return
     path = Path(path)
@@ -73,7 +73,9 @@ def save(path, *, cookies, user_agent, renew_after=None, last_accepted=None):
     accepted = last_accepted if last_accepted is not None else old.get("last_accepted") if same_binding else None
     record = {"version": 1, "saved_at": time.time(), "user_agent": user_agent,
               "cookies": cookies, "renew_after": renew_after,
-              "last_accepted": accepted, "reese_sha256": digest}
+              "last_accepted": accepted, "reese_sha256": digest,
+              "sensor_script_url": sensor_script_url or old.get("sensor_script_url"),
+              "renewal_retry_after": renewal_retry_after}
     tmp = str(path) + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.chmod(tmp, 0o600)

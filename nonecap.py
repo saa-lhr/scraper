@@ -39,10 +39,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class NoneCapClient:
-    def __init__(self, api_key, *, max_solves=50, timeout=150, log=lambda msg: None, events_path=None, transport=None):
+    def __init__(self, api_key, *, max_solves=50, timeout=150, log=lambda msg: None, events_path=None, transport=None, before_submit=None):
         self.api_key, self.max_solves, self.timeout = api_key, max_solves, timeout
         self.log, self.events_path = log, events_path
         self.transport = transport or self._http
+        self.before_submit = before_submit
         self.submitted = 0
         self.disabled = None
         self.next_allowed = 0
@@ -113,6 +114,8 @@ class NoneCapClient:
                    "proxy": {"scheme": "http", "host": host, "port": int(port), "username": username, "password": password}}
         if rqdata:
             payload["rqdata"] = rqdata
+        if self.before_submit:
+            self.before_submit(proxy)
         deadline = time.monotonic() + self.timeout
         self.submitted += 1
         solve_id = None
