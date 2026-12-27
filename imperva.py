@@ -536,7 +536,7 @@ class ImpervaBrowser:
             candidates = list(self.documents.values())
             candidates.sort(key=lambda r: classify(r.get("status", 0), r.get("text", "")) != "hcaptcha")
             for response in candidates:
-                grace = min(8, self.renewal_timeout / 2) if renewal else 0
+                grace = min(8, self.renewal_timeout / 2, self.timeout / 2)
                 result = self._protection(response, allow_paid=time.monotonic() - started >= grace)
                 if result == "submitted":
                     deadline = time.monotonic() + self.timeout
@@ -549,7 +549,7 @@ class ImpervaBrowser:
                 self.save_session()
                 return
             backend_reached = not blocking and self.document and self.document.get("status") == 400 and bool(self.cookie_values())
-            if renewal and not injected and not blocking and sensor_url(self.sensor_script_url):
+            if renewal and not injected and not blocking and self.document is not None and sensor_url(self.sensor_script_url):
                 if urlsplit(self.cdp.eval("location.href") or "").hostname == "book.flysaa.com":
                     # Execute ONLY the native script observed on this site, in
                     # the same real browser/UA/proxy. No fabricated sensor data.

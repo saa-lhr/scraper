@@ -180,6 +180,15 @@ class Renewal(unittest.TestCase):
         self.assertEqual(len([x for x in c.calls if x[0]=='navigate']),navs)
         self.assertTrue(any('NOT confirmed' in str(x) for x in imp.log.call_args_list))
 
+    def test_cold_bootstrap_also_gives_native_sensor_grace_before_paid_widget(self):
+        from test_nonecap import MARKUP
+        c=FramesCDP();imp=ImpervaBrowser(c,Mock(),'/unused',timeout=.02)
+        c.queued=response('cap',BOOTSTRAP_URL,'root');c.bodies['cap']=MARKUP
+        imp._protection=Mock(return_value='waiting')
+        from imperva import ImpervaError
+        with patch('imperva.time.sleep'),self.assertRaises(ImpervaError):imp.bootstrap()
+        self.assertFalse(imp._protection.call_args_list[0].kwargs['allow_paid'])
+
     def test_native_grace_does_not_buy_for_visible_widget(self):
         from test_nonecap import MARKUP
         c, imp = self.controller()
