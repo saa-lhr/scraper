@@ -148,10 +148,14 @@ xvfb-run -a python3 smoke.py --fresh-cookie-each-case LHR-JFK:2027-03-17
 ./run.sh --resume-run 19
 
 # Offline regression tests:
-python3 -m unittest -q test_scraper test_imperva test_sweep_recovery test_nonecap test_frames test_proxy_health test_solve_budget
+python3 -m unittest -q test_scraper test_imperva test_sweep_recovery test_nonecap test_frames test_proxy_health test_solve_budget test_session_locks
 ```
 
-Overlapping sweeps are rejected with exit 75. A run with any failed or untested
+Overlapping sweeps are rejected immediately with exit 75, even if the first
+sweep is waiting for the keeper. A sweep waits up to 180 seconds for a brief
+keeper/maintenance operation (`--session-lock-wait` overrides this). A timeout
+also exits 75 without creating a run; it does not queue or start a later retry.
+A run with any failed or untested
 date is `partial` (nonzero exit), never `ok`. Shared authentication failures
 pause as `blocked`; other fatal startup failures are `error`.
 Retries are bounded (`--attempts`, default 2), with one same-session free
@@ -203,6 +207,20 @@ Existing four-times-daily `chris` cron schedule (UTC):
 TZ=UTC
 0 0,6,12,18 * * * /home/chris/saa_scraper/run.sh >> /home/chris/saa_scraper/cron.log 2>&1
 ```
+
+Scheduling uses two process locks:
+
+* `.sweep.lock`: nonblocking singleton for sweeps, resumes and smoke tests,
+  held while waiting **and** running. Additional sweeps never queue.
+* `.run.lock`: unchanged shared account/session lock used by the keeper and
+  all account workers. A sweep waits at most 180 seconds for maintenance, then
+  starts only after acquiring it. No database run, login or paid solve starts
+  while waiting. The keeper continues skipping when account work is active.
+
+This avoids losing a six-hour cron opportunity to a seconds-long keeper refresh
+(the December 28 noon collision). Existing keeper processes need no restart.
+Never delete or replace either lock file to unlock it: the OS releases locks
+when the owning process closes/exits; file existence alone is not a held lock.
 
 ## Append-only history and honest coverage
 

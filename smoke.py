@@ -2,12 +2,12 @@
 """Bounded live check, writing history only for explicitly supplied route/date pairs."""
 import argparse
 from datetime import date
-import fcntl
 import json
 import os
 import saa_scrape as s
 from sweep import search_date, flight_rows
 from solve_budget import SolveBudget
+from session_locks import sweep_locks, LockUnavailable, DEFAULT_SESSION_WAIT, session_wait_seconds
 
 
 def main():
@@ -16,14 +16,15 @@ def main():
     p.add_argument("--proxy", type=int, default=0)
     p.add_argument("--force-refresh", action="store_true")
     p.add_argument("--fresh-cookie-each-case", action="store_true", help="Clear only reese84 before each case to verify fresh browser minting")
+    p.add_argument("--session-lock-wait", type=session_wait_seconds, default=DEFAULT_SESSION_WAIT,
+                   help="Bounded wait for keeper/maintenance; other sweeps/tests never queue")
     args = p.parse_args()
     cases = []
     for case in args.cases:
         route, day = case.split(":", 1)
         origin, destination = route.upper().split("-")
         cases.append((origin, destination, date.fromisoformat(day)))
-    with open(os.path.join(s.HOME, ".run.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with sweep_locks(s.HOME, wait_seconds=args.session_lock_wait, log=s.log):
         db = s.DB()
         run_id = db.start_run([f"{o}-{d}" for o, d, _ in cases], 0)
         browser = None
@@ -72,4 +73,8 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except LockUnavailable as error:
+        s.log(str(error))
+        raise SystemExit(75)

@@ -20,6 +20,7 @@ imperva-stage/
 imperva_inspect.py
 *.log
 .run.lock
+.sweep.lock
 __pycache__/
 *.pyc
 *.har

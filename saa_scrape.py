@@ -37,6 +37,7 @@ from cdp import Chrome
 from imperva import ImpervaBrowser
 import session_state
 from auth_state import AuthenticationError
+from session_locks import sweep_locks, LockUnavailable, DEFAULT_SESSION_WAIT, session_wait_seconds
 from nonecap import NoneCapClient
 from route_validation import validate_stored_row, RouteMismatch, save_evidence
 
@@ -990,6 +991,8 @@ def main():
     p.add_argument("--uses-per-proxy", type=int, default=0, help="Deprecated count-based rotation; measured health switching is automatic")
     p.add_argument("--resume-run", type=int, help="Resume an interrupted/partial run, retrying pending/error dates only")
     p.add_argument("--pace", type=float, default=1.0, help="Seconds between daily searches")
+    p.add_argument("--session-lock-wait", type=session_wait_seconds, default=DEFAULT_SESSION_WAIT,
+                   help="Seconds to wait for an in-progress keeper/maintenance operation (default 180; other sweeps never queue)")
     args = p.parse_args()
     if not CONFIG or not PROXIES:
         p.error("Copy config.example.json to config.json and supply credentials/proxies first")
@@ -999,13 +1002,12 @@ def main():
     if args.keepalive:
         return keep_session_alive()
     from sweep import run_sweep
-    with open(os.path.join(HOME, ".run.lock"), "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            log("Another scrape/refresh holds the session lock; refusing overlapping run")
-            return 75
-        return run_sweep(sys.modules[__name__], args)
+    try:
+        with sweep_locks(HOME, wait_seconds=args.session_lock_wait, log=log):
+            return run_sweep(sys.modules[__name__], args)
+    except LockUnavailable as error:
+        log(str(error))
+        return 75
 
 
 if __name__ == "__main__":
